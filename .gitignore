@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.env
+.data/
+*.log
+gui/BuildInfo.g.cs
+gui/lib/
+
+

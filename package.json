@@ -1,0 +1,46 @@
+{
+  "name": "antigravity-bridge-mcp",
+  "version": "1.0.0",
+  "description": "MCP server bridging Windows Gemini Desktop App and local MCP clients to Antigravity CLI and Antigravity IDE",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "antigravity-bridge-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:ui": "vite build --config workbench-ui/vite.config.ts",
+    "build:gui": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-gui.ps1",
+    "build:all": "pnpm build && pnpm build:ui && pnpm build:gui",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "dev:http": "tsx src/index.ts --transport http",
+    "dev:stdio": "tsx src/index.ts --transport stdio",
+    "start:http": "node dist/index.js --transport http",
+    "start:stdio": "node dist/index.js --transport stdio",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "cors": "^2.8.5",
+    "express": "^5.2.1",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "lucide-react": "^1.89.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vite": "^8.4.2",
+    "vitest": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

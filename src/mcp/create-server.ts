@@ -1,0 +1,1451 @@
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import type { AgyRunner } from "../agy/agy-runner.js";
+import type { TaskManager } from "../agy/task-manager.js";
+import type { GitInspector } from "../ide/git-inspector.js";
+import type { AntigravityIdeLauncher } from "../ide/ide-launcher.js";
+import {
+  adbCaptureScreen,
+  adbInstallApk,
+  adbListDevices,
+  adbReadLogcat
+} from "../local/adb-tools.js";
+import { captureBrowserScreenshot } from "../local/browser-tools.js";
+import { CheckpointManager } from "../local/checkpoint-manager.js";
+import {
+  readWindowsClipboard,
+  writeWindowsClipboard
+} from "../local/clipboard-tools.js";
+import { BackgroundProcessManager } from "../local/process-manager.js";
+import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
+import type { AuditLogger } from "../security/audit-log.js";
+import type { AppConfig, AuthContext, TaskRecord } from "../types.js";
+import type { WorkbenchEventBus } from "../workbench/event-bus.js";
+
+export interface McpBridgeDeps {
+  config: AppConfig;
+  runner: AgyRunner;
+  taskManager: TaskManager;
+  ideLauncher: AntigravityIdeLauncher;
+  gitInspector: GitInspector;
+  localTools: LocalWorkspaceTools;
+  processManager?: BackgroundProcessManager;
+  checkpointManager?: CheckpointManager;
+  auditLogger: AuditLogger;
+  workbenchBus?: WorkbenchEventBus;
+}
+
+function formatToolSuccess(summary: string, payload: unknown) {
+  return {
+    content: [
+      {
+        type: "text" as const,
+        text: `${summary}\n\n${JSON.stringify(payload, null, 2)}`
+      }
+    ]
+  };
+}
+
+function formatToolError(message: string, details?: unknown) {
+  const suffix = details ? `\n\n${JSON.stringify(details, null, 2)}` : "";
+  return {
+    isError: true as const,
+    content: [
+      {
+        type: "text" as const,
+        text: `Error: ${message}${suffix}`
+      }
+    ]
+  };
+}
+
+function buildTaskPayload(task: TaskRecord) {
+  return {
+    task_id: task.taskId,
+    status: task.status,
+    conversation_id: task.conversationId ?? null,
+    working_dir: task.workingDir,
+    mode: task.mode,
+    auto_approve: task.autoApprove,
+    sandbox: task.sandbox,
+    model: task.model ?? null,
+    effort: task.effort ?? null,
+    created_at: task.createdAt,
+    updated_at: task.updatedAt,
+    finished_at: task.finishedAt ?? null,
+    duration_seconds: task.durationSeconds ?? null,
+    num_turns: task.numTurns ?? null,
+    usage: task.usage ?? null,
+    response: task.responseText || null,
+    streaming_tail: task.status === "running" ? task.streamingTextTail || null : null,
+    error: task.errorText ?? null,
+    exit_code: task.exitCode ?? null,
+    ide_opened: task.ideOpened ?? null,
+    ide_open_error: task.ideOpenError ?? null,
+    recent_progress: task.progress.slice(-10)
+  };
+}
+
+const READ_ONLY_ANNOTATIONS = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false
+};
+
+const WRITE_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+  openWorldHint: false
+};
+
+const EXEC_ANNOTATIONS = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: false,
+  openWorldHint: false
+};
+
+export function createAntigravityMcpServer(
+  deps: McpBridgeDeps,
+  authContext?: AuthContext,
+  activeEventId?: string
+): McpServer {
+  const server = new McpServer({
+    name: "antigravity-bridge",
+    version: "1.0.0"
+  });
+
+  // 1. run_coding_task
+  server.registerTool(
+    "run_coding_task",
+    {
+      title: "Run Coding Task via Antigravity",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Delegates a coding, debugging, refactoring, or codebase analysis task to the local Antigravity engine (agy). " +
+        "Waits up to wait_seconds (default 20s, max 45s) for completion. If the task finishes within wait_seconds, returns the full response and conversation_id immediately. " +
+        "If it is still running, returns status='running' with a task_id and conversation_id so you can poll progress with get_task_status. " +
+        "To continue an existing coding session, pass conversation_id from a previous run.",
+      inputSchema: {
+        prompt: z.string().min(1).describe("Clear coding or analysis instructions for Antigravity."),
+        working_dir: z
+          .string()
+          .min(1)
+          .describe("Absolute path to the target project directory on Windows (e.g. D:\\my-app)."),
+        mode: z
+          .enum(["auto", "accept-edits", "plan"])
+          .optional()
+          .default("auto")
+          .describe("Execution mode: 'auto' (default, full agent), 'accept-edits', or 'plan' (read-only analysis)."),
+        auto_approve: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Whether to auto-approve tool permissions (--dangerously-skip-permissions). Default true."),
+        sandbox: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Enable Antigravity terminal sandbox restrictions (--sandbox). Default false."),
+        conversation_id: z
+          .string()
+          .optional()
+          .describe("Optional conversation UUID from a prior run to continue the same session."),
+        model: z
+          .string()
+          .optional()
+          .describe("Optional model ID from list_models (e.g. gemini-4-neon-high)."),
+        effort: z
+          .enum(["low", "medium", "high", "xhigh", "max"])
+          .optional()
+          .describe("Optional reasoning effort tier."),
+        add_dirs: z
+          .array(z.string())
+          .optional()
+          .describe("Optional extra directories to include in the workspace."),
+        wait_seconds: z
+          .number()
+          .min(0)
+          .max(45)
+          .optional()
+          .describe("Seconds to wait synchronously before returning a running handle (0-45, default from server config)."),
+        open_ide_on_complete: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("If true, opens working_dir in Antigravity IDE automatically when the task completes.")
+      }
+    },
+    async (args) => {
+      const waitSeconds = args.wait_seconds ?? deps.config.defaultWaitSeconds;
+      try {
+        const started = deps.taskManager.startTask({
+          prompt: args.prompt,
+          workingDir: args.working_dir,
+          mode: args.mode,
+          autoApprove: args.auto_approve,
+          sandbox: args.sandbox,
+          conversationId: args.conversation_id,
+          model: args.model,
+          effort: args.effort,
+          addDirs: args.add_dirs,
+          openIdeOnComplete: args.open_ide_on_complete
+        });
+
+        deps.auditLogger.log(authContext, {
+          tool: "run_coding_task",
+          workingDir: started.workingDir,
+          taskId: started.taskId,
+          conversationId: started.conversationId,
+          outcome: "started",
+          details: {
+            mode: started.mode,
+            autoApprove: started.autoApprove,
+            sandbox: started.sandbox,
+            model: started.model
+          }
+        });
+
+        const current =
+          waitSeconds > 0
+            ? (await deps.taskManager.waitForTask(started.taskId, waitSeconds)) ?? started
+            : started;
+
+        const payload = buildTaskPayload(current);
+        const summary =
+          current.status === "running"
+            ? `Task ${current.taskId} is still running in background. Call get_task_status with task_id="${current.taskId}" to wait/poll for completion.`
+            : `Task ${current.taskId} finished with status "${current.status}".`;
+
+        return formatToolSuccess(summary, payload);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "run_coding_task",
+          workingDir: args.working_dir,
+          conversationId: args.conversation_id,
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 2. get_task_status
+  server.registerTool(
+    "get_task_status",
+    {
+      title: "Get Coding Task Status",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Checks status, progress events, and final output of a background task started by run_coding_task. " +
+        "Optionally waits up to wait_seconds (default 15s, max 45s) for completion before returning.",
+      inputSchema: {
+        task_id: z.string().min(1).describe("The task_id returned by run_coding_task."),
+        wait_seconds: z
+          .number()
+          .min(0)
+          .max(45)
+          .optional()
+          .default(15)
+          .describe("Seconds to wait for task completion before returning (0-45, default 15).")
+      }
+    },
+    async (args) => {
+      const task = await deps.taskManager.getTask(args.task_id, args.wait_seconds);
+      if (!task) {
+        deps.auditLogger.log(authContext, {
+          tool: "get_task_status",
+          taskId: args.task_id,
+          outcome: "error",
+          details: { error: "Task not found" }
+        });
+        return formatToolError(`Task not found: ${args.task_id}`);
+      }
+
+      deps.auditLogger.log(authContext, {
+        tool: "get_task_status",
+        workingDir: task.workingDir,
+        taskId: task.taskId,
+        conversationId: task.conversationId,
+        outcome: "success",
+        details: { status: task.status }
+      });
+
+      const summary =
+        task.status === "running"
+          ? `Task ${task.taskId} is still running.`
+          : `Task ${task.taskId} has status "${task.status}".`;
+      return formatToolSuccess(summary, buildTaskPayload(task));
+    }
+  );
+
+  // 3. cancel_task
+  server.registerTool(
+    "cancel_task",
+    {
+      title: "Cancel Running Task",
+      annotations: EXEC_ANNOTATIONS,
+      description: "Terminates a running Antigravity coding task and its child processes.",
+      inputSchema: {
+        task_id: z.string().min(1).describe("The task_id to cancel.")
+      }
+    },
+    async (args) => {
+      const task = await deps.taskManager.cancelTask(args.task_id);
+      if (!task) {
+        deps.auditLogger.log(authContext, {
+          tool: "cancel_task",
+          taskId: args.task_id,
+          outcome: "error",
+          details: { error: "Task not found" }
+        });
+        return formatToolError(`Task not found: ${args.task_id}`);
+      }
+
+      deps.auditLogger.log(authContext, {
+        tool: "cancel_task",
+        workingDir: task.workingDir,
+        taskId: task.taskId,
+        conversationId: task.conversationId,
+        outcome: "success",
+        details: { status: task.status }
+      });
+
+      return formatToolSuccess(
+        `Task ${task.taskId} status is now "${task.status}".`,
+        buildTaskPayload(task)
+      );
+    }
+  );
+
+  // 4. list_tasks
+  server.registerTool(
+    "list_tasks",
+    {
+      title: "List Recent Bridge Tasks",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description: "Lists recent coding tasks tracked by this MCP bridge server.",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional().default(20),
+        status: z
+          .enum(["running", "completed", "failed", "cancelled"])
+          .optional()
+          .describe("Optional filter by task status.")
+      }
+    },
+    async (args) => {
+      const tasks = deps.taskManager.listTasks(args.limit, args.status);
+      deps.auditLogger.log(authContext, {
+        tool: "list_tasks",
+        outcome: "success",
+        details: { count: tasks.length }
+      });
+      return formatToolSuccess(
+        `Found ${tasks.length} task(s).`,
+        tasks.map((t) => ({
+          task_id: t.taskId,
+          status: t.status,
+          conversation_id: t.conversationId ?? null,
+          working_dir: t.workingDir,
+          mode: t.mode,
+          prompt_preview: t.promptPreview,
+          created_at: t.createdAt,
+          finished_at: t.finishedAt ?? null
+        }))
+      );
+    }
+  );
+
+  // 5. list_conversations
+  server.registerTool(
+    "list_conversations",
+    {
+      title: "List Antigravity Conversations",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists saved Antigravity CLI conversations so you can inspect titles/IDs and resume one via run_coding_task(conversation_id=...).",
+      inputSchema: {
+        limit: z.number().int().min(1).max(100).optional().default(20),
+        sort: z.enum(["age", "size"]).optional().default("age")
+      }
+    },
+    async (args) => {
+      try {
+        const result = await deps.runner.listConversations(args.limit, args.sort);
+        deps.auditLogger.log(authContext, {
+          tool: "list_conversations",
+          outcome: "success",
+          details: { count: result.conversations.length }
+        });
+        return formatToolSuccess(
+          `Found ${result.conversations.length} saved conversation(s).`,
+          result
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "list_conversations",
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 6. list_models
+  server.registerTool(
+    "list_models",
+    {
+      title: "List Available Antigravity Models",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description: "Queries available Antigravity model IDs and display names from the local agy CLI.",
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const models = await deps.runner.listModels();
+        deps.auditLogger.log(authContext, {
+          tool: "list_models",
+          outcome: "success",
+          details: { count: models.length }
+        });
+        return formatToolSuccess(`Found ${models.length} model(s).`, { models });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "list_models",
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 7. open_in_antigravity_ide
+  server.registerTool(
+    "open_in_antigravity_ide",
+    {
+      title: "Open Project or File in Antigravity IDE",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Opens a workspace directory or specific file (optionally at a line and column) inside the local Antigravity IDE desktop window.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to a folder or file to open."),
+        line: z.number().int().min(1).optional().describe("Optional 1-based line number when opening a file."),
+        column: z.number().int().min(1).optional().describe("Optional 1-based column number when opening a file."),
+        new_window: z.boolean().optional().default(false).describe("Open in a new IDE window instead of reusing the active window.")
+      }
+    },
+    async (args) => {
+      try {
+        const res = await deps.ideLauncher.open({
+          path: args.path,
+          line: args.line,
+          column: args.column,
+          newWindow: args.new_window
+        });
+        deps.auditLogger.log(authContext, {
+          tool: "open_in_antigravity_ide",
+          workingDir: args.path,
+          outcome: res.ok ? "success" : "error",
+          details: res
+        });
+        return res.ok
+          ? formatToolSuccess(res.message, res)
+          : formatToolError(res.message, res);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "open_in_antigravity_ide",
+          workingDir: args.path,
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 8. git_inspect
+  server.registerTool(
+    "git_inspect",
+    {
+      title: "Inspect Git Status & Diff",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Inspects git status, diff summary, and patch content in a project directory so Gemini can review changes made by Antigravity.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        file: z.string().optional().describe("Optional relative file path to scope the diff."),
+        staged: z.boolean().optional().default(false).describe("Inspect staged (--cached) changes instead of unstaged changes."),
+        max_chars: z.number().int().min(500).max(50000).optional().default(12000).describe("Maximum diff characters to return.")
+      }
+    },
+    async (args) => {
+      try {
+        const result = await deps.gitInspector.inspect({
+          workingDir: args.working_dir,
+          file: args.file,
+          staged: args.staged,
+          maxChars: args.max_chars
+        });
+        deps.auditLogger.log(authContext, {
+          tool: "git_inspect",
+          workingDir: result.workingDir,
+          outcome: "success",
+          details: { isGitRepo: result.isGitRepo, truncated: result.truncated }
+        });
+        return formatToolSuccess(
+          result.isGitRepo
+            ? `Git inspection complete for ${result.workingDir}.`
+            : `${result.workingDir} is not a git repository.`,
+          result
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "git_inspect",
+          workingDir: args.working_dir,
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  async function runAudited<T>(
+    toolName: string,
+    workingDir: string | undefined,
+    fn: () => Promise<T> | T,
+    summarize: (result: T) => string,
+    auditDetails?: (result: T) => Record<string, unknown>
+  ) {
+    try {
+      const result = await fn();
+      deps.auditLogger.log(authContext, {
+        tool: toolName,
+        workingDir,
+        outcome: "success",
+        details: auditDetails ? auditDetails(result) : undefined
+      });
+      return formatToolSuccess(summarize(result), result);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      deps.auditLogger.log(authContext, {
+        tool: toolName,
+        workingDir,
+        outcome: "error",
+        details: { error: msg }
+      });
+      return formatToolError(msg);
+    }
+  }
+
+  const THOUGHT_SCHEMA = z
+    .string()
+    .max(500)
+    .optional()
+    .describe("Optional short reasoning note explaining why this step is being taken (displayed in real-time activity stream).");
+
+  // 9. fs_list_dir
+  server.registerTool(
+    "fs_list_dir",
+    {
+      title: "List Local Directory",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists files and subdirectories inside a local Windows folder directly (uses Gemini's own quota, not agy quota).",
+      inputSchema: {
+        dir: z.string().min(1).describe("Absolute path to the directory to list."),
+        max_depth: z.number().int().min(1).max(4).optional().default(2).describe("Recursion depth (1-4, default 2)."),
+        max_entries: z.number().int().min(1).max(500).optional().default(200).describe("Maximum entries returned (1-500)."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_list_dir",
+        args.dir,
+        () => deps.localTools.listDir({ dir: args.dir, maxDepth: args.max_depth, maxEntries: args.max_entries }),
+        (r) => `Listed ${r.entries.length} entries in ${r.dir}${r.truncated ? " (truncated)" : ""}.`,
+        (r) => ({ count: r.entries.length, truncated: r.truncated })
+      )
+  );
+
+  // 10. fs_read_file
+  server.registerTool(
+    "fs_read_file",
+    {
+      title: "Read Local File",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Reads a UTF-8 text file with 1-based line numbers directly (uses Gemini's own quota, not agy quota).",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the file to read."),
+        start_line: z.number().int().min(1).optional().default(1).describe("1-based start line (default 1)."),
+        end_line: z.number().int().min(1).optional().describe("Optional 1-based inclusive end line."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_read_file",
+        args.path,
+        () => deps.localTools.readFile({ path: args.path, startLine: args.start_line, endLine: args.end_line }),
+        (r) => `Read lines ${r.startLine}-${r.endLine} of ${r.totalLines} from ${r.path}.`,
+        (r) => ({ startLine: r.startLine, endLine: r.endLine, totalLines: r.totalLines })
+      )
+  );
+
+  // 11. fs_write_file
+  server.registerTool(
+    "fs_write_file",
+    {
+      title: "Write Local File",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Creates or overwrites a UTF-8 file directly on disk (uses Gemini's own quota, not agy quota).",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the file to write."),
+        content: z.string().describe("Full UTF-8 contents to write to the file."),
+        create_dirs: z.boolean().optional().default(true).describe("Automatically create parent directories if missing."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_write_file",
+        args.path,
+        () => {
+          const res = deps.localTools.writeFile({ path: args.path, content: args.content, createDirs: args.create_dirs });
+          if (activeEventId) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, { diff: res.diff });
+          }
+          return {
+            path: res.path,
+            bytesWritten: res.bytesWritten,
+            addedLines: res.addedLines,
+            removedLines: res.removedLines,
+            isNewFile: res.isNewFile
+          };
+        },
+        (r) =>
+          `${r.isNewFile ? "Created" : "Wrote"} ${r.path} (+${r.addedLines} -${r.removedLines}, ${r.bytesWritten} bytes).`,
+        (r) => ({
+          bytesWritten: r.bytesWritten,
+          addedLines: r.addedLines,
+          removedLines: r.removedLines,
+          isNewFile: r.isNewFile
+        })
+      )
+  );
+
+  // 12. fs_edit_file
+  server.registerTool(
+    "fs_edit_file",
+    {
+      title: "Edit Local File",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Replaces an exact text snippet inside an existing local file (uses Gemini's own quota, not agy quota).",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the file to edit."),
+        target: z.string().min(1).describe("Exact existing text block to replace (including indentation)."),
+        replacement: z.string().describe("Replacement text block."),
+        replace_all: z.boolean().optional().default(false).describe("Replace all occurrences instead of requiring a single unique match."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_edit_file",
+        args.path,
+        () => {
+          const res = deps.localTools.editFile({
+            path: args.path,
+            target: args.target,
+            replacement: args.replacement,
+            replaceAll: args.replace_all
+          });
+          if (activeEventId) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, { diff: res.diff });
+          }
+          return {
+            path: res.path,
+            replacements: res.replacements,
+            addedLines: res.addedLines,
+            removedLines: res.removedLines
+          };
+        },
+        (r) => `Applied ${r.replacements} replacement(s) to ${r.path} (+${r.addedLines} -${r.removedLines}).`,
+        (r) => ({
+          replacements: r.replacements,
+          addedLines: r.addedLines,
+          removedLines: r.removedLines
+        })
+      )
+  );
+
+  // 13. fs_search
+  server.registerTool(
+    "fs_search",
+    {
+      title: "Search Local Codebase",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Searches text or regex patterns across local files in a workspace (uses Gemini's own quota, not agy quota).",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the workspace directory."),
+        query: z.string().min(1).describe("Substring or regular expression to search for."),
+        is_regex: z.boolean().optional().default(false).describe("Interpret query as a regular expression."),
+        file_glob: z.string().optional().describe("Optional filename glob filter such as '*.ts' or '*.cs'."),
+        max_results: z.number().int().min(1).max(300).optional().default(80).describe("Maximum matches to return."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_search",
+        args.working_dir,
+        () =>
+          deps.localTools.searchCode({
+            workingDir: args.working_dir,
+            query: args.query,
+            isRegex: args.is_regex,
+            fileGlob: args.file_glob,
+            maxResults: args.max_results
+          }),
+        (r) => `Found ${r.matches.length} match(es) in ${r.workingDir}${r.truncated ? " (truncated)" : ""}.`,
+        (r) => ({ count: r.matches.length, truncated: r.truncated })
+      )
+  );
+
+  // 14. run_shell_command
+  server.registerTool(
+    "run_shell_command",
+    {
+      title: "Run PowerShell Command",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Runs a non-interactive PowerShell command in a local directory (for builds, tests, git, package managers) using Gemini's own quota.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the working directory."),
+        command: z.string().min(1).describe("PowerShell command to execute."),
+        timeout_seconds: z.number().min(1).max(300).optional().default(60).describe("Command timeout in seconds (1-300, default 60)."),
+        max_chars: z.number().int().min(1000).max(60000).optional().default(24000).describe("Max characters per stdout/stderr stream."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "run_shell_command",
+        args.working_dir,
+        async () => {
+          let pendingChunk = "";
+          let flushTimer: NodeJS.Timeout | undefined;
+          const flushOutput = () => {
+            if (flushTimer) {
+              clearTimeout(flushTimer);
+              flushTimer = undefined;
+            }
+            if (pendingChunk && activeEventId) {
+              const chunk = pendingChunk;
+              pendingChunk = "";
+              deps.workbenchBus?.recordToolUpdate(activeEventId, { outputChunk: chunk });
+            }
+          };
+
+          try {
+            const res = await deps.localTools.runShellCommand({
+              workingDir: args.working_dir,
+              command: args.command,
+              timeoutSeconds: args.timeout_seconds,
+              maxChars: args.max_chars,
+              onOutput: activeEventId
+                ? (chunk) => {
+                    pendingChunk += chunk;
+                    if (!flushTimer) {
+                      flushTimer = setTimeout(flushOutput, 160);
+                    }
+                  }
+                : undefined
+            });
+            flushOutput();
+            if (activeEventId) {
+              deps.workbenchBus?.recordToolUpdate(activeEventId, { exitCode: res.exitCode });
+            }
+            return res;
+          } finally {
+            flushOutput();
+          }
+        },
+        (r) =>
+          r.timedOut
+            ? `Command timed out after ${r.durationMs}ms.`
+            : `Command exited with code ${r.exitCode} in ${r.durationMs}ms.`,
+        (r) => ({ exitCode: r.exitCode, timedOut: r.timedOut, durationMs: r.durationMs })
+      )
+  );
+
+  // 15. report_thought
+  server.registerTool(
+    "report_thought",
+    {
+      title: "Report Thinking Step",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Streams a brief thinking or planning note directly into the local Antigravity Bridge activity feed so the user can follow reasoning in real time.",
+      inputSchema: {
+        title: z.string().min(1).max(120).describe("Short heading for the current thinking step."),
+        thought: z.string().min(1).max(2000).describe("Concise reasoning, plan, or analysis summary."),
+        working_dir: z.string().optional().describe("Optional active workspace path.")
+      }
+    },
+    async (args) => {
+      if (activeEventId) {
+        deps.workbenchBus?.recordToolUpdate(activeEventId, {
+          summary: args.title.trim(),
+          thought: args.thought.trim()
+        });
+      }
+      deps.auditLogger.log(authContext, {
+        tool: "report_thought",
+        workingDir: args.working_dir,
+        outcome: "success",
+        details: { title: args.title.slice(0, 80) }
+      });
+      return formatToolSuccess(`Recorded thought: ${args.title}`, { ok: true });
+    }
+  );
+
+  const getProcessManager = () => {
+    if (!deps.processManager) {
+      deps.processManager = new BackgroundProcessManager(deps.config.allowedRoots);
+    }
+    return deps.processManager;
+  };
+
+  const getCheckpointManager = () => {
+    if (!deps.checkpointManager) {
+      deps.checkpointManager = new CheckpointManager(deps.config.dataDir, deps.config.allowedRoots);
+    }
+    return deps.checkpointManager;
+  };
+
+  // 16. fs_multi_edit
+  server.registerTool(
+    "fs_multi_edit",
+    {
+      title: "Multi-Edit Local File",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Applies multiple ordered text replacements inside a single file atomically and computes one combined +n/-n diff for the Workbench.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the file to edit."),
+        edits: z
+          .array(
+            z.object({
+              target: z.string().min(1).describe("Exact existing text block to replace."),
+              replacement: z.string().describe("Replacement text block."),
+              replace_all: z.boolean().optional().default(false)
+            })
+          )
+          .min(1)
+          .max(50)
+          .describe("Ordered list of replacements to apply."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_multi_edit",
+        args.path,
+        () => {
+          const res = deps.localTools.multiEditFile({
+            path: args.path,
+            edits: args.edits.map((e) => ({
+              target: e.target,
+              replacement: e.replacement,
+              replaceAll: e.replace_all
+            }))
+          });
+          if (activeEventId) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, { diff: res.diff });
+          }
+          return {
+            path: res.path,
+            editsApplied: res.editsApplied,
+            totalReplacements: res.totalReplacements,
+            addedLines: res.addedLines,
+            removedLines: res.removedLines
+          };
+        },
+        (r) => `Applied ${r.editsApplied} edit(s) (${r.totalReplacements} replacements) to ${r.path} (+${r.addedLines} -${r.removedLines}).`,
+        (r) => ({
+          editsApplied: r.editsApplied,
+          addedLines: r.addedLines,
+          removedLines: r.removedLines
+        })
+      )
+  );
+
+  // 17. fs_find_files
+  server.registerTool(
+    "fs_find_files",
+    {
+      title: "Find Files by Glob Pattern",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Finds files inside a workspace by filename or path glob pattern such as '**/*.tsx' or '*router*'.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the workspace directory."),
+        pattern: z.string().min(1).describe("Glob pattern (supports **, *, ?)."),
+        max_results: z.number().int().min(1).max(500).optional().default(150),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_find_files",
+        args.working_dir,
+        () =>
+          deps.localTools.findFiles({
+            workingDir: args.working_dir,
+            pattern: args.pattern,
+            maxResults: args.max_results
+          }),
+        (r) => `Found ${r.files.length} file(s) matching "${r.pattern}"${r.truncated ? " (truncated)" : ""}.`,
+        (r) => ({ count: r.files.length, truncated: r.truncated })
+      )
+  );
+
+  // 18. fs_move_file
+  server.registerTool(
+    "fs_move_file",
+    {
+      title: "Move or Rename Local File",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Moves or renames a local file or directory, creating destination parent folders automatically.",
+      inputSchema: {
+        source_path: z.string().min(1).describe("Absolute path of the existing file or folder."),
+        dest_path: z.string().min(1).describe("Absolute destination path."),
+        overwrite: z.boolean().optional().default(false).describe("Overwrite destination if it exists."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_move_file",
+        args.dest_path,
+        () =>
+          deps.localTools.moveFile({
+            sourcePath: args.source_path,
+            destPath: args.dest_path,
+            overwrite: args.overwrite
+          }),
+        (r) => `Moved ${r.sourcePath} -> ${r.destPath}.`,
+        (r) => ({ sourcePath: r.sourcePath, destPath: r.destPath, isDirectory: r.isDirectory })
+      )
+  );
+
+  // 19. fs_delete_file
+  server.registerTool(
+    "fs_delete_file",
+    {
+      title: "Delete Local File or Directory",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Deletes a local file (or directory when recursive=true). Refuses drive roots.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to delete."),
+        recursive: z.boolean().optional().default(false).describe("Required to delete a directory."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_delete_file",
+        args.path,
+        () => deps.localTools.deleteFile({ path: args.path, recursive: args.recursive }),
+        (r) => `Deleted ${r.isDirectory ? "directory" : "file"} ${r.path}.`,
+        (r) => ({ path: r.path, isDirectory: r.isDirectory })
+      )
+  );
+
+  // 20. proc_start
+  server.registerTool(
+    "proc_start",
+    {
+      title: "Start Background Process",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Starts a long-running background process (e.g. dev server, vite, watcher) and returns proc_id and pid without blocking.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the working directory."),
+        command: z.string().min(1).describe("PowerShell command to run in background."),
+        name: z.string().max(80).optional().describe("Optional friendly label for the process."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "proc_start",
+        args.working_dir,
+        () => {
+          const info = getProcessManager().start({
+            workingDir: args.working_dir,
+            command: args.command,
+            name: args.name
+          });
+          return info;
+        },
+        (r) => `Started background process ${r.procId} (pid=${r.pid ?? "unknown"}).`,
+        (r) => ({ procId: r.procId, pid: r.pid })
+      )
+  );
+
+  // 21. proc_read_logs
+  server.registerTool(
+    "proc_read_logs",
+    {
+      title: "Read Background Process Logs",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Reads the latest buffered stdout/stderr lines and status from a background process started with proc_start.",
+      inputSchema: {
+        proc_id: z.string().min(1).describe("The proc_id returned by proc_start."),
+        tail_lines: z.number().int().min(1).max(1000).optional().default(120),
+        grep: z.string().optional().describe("Optional case-insensitive substring filter."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "proc_read_logs",
+        undefined,
+        () => {
+          const res = getProcessManager().readLogs({
+            procId: args.proc_id,
+            tailLines: args.tail_lines,
+            grep: args.grep
+          });
+          if (activeEventId && res.logs) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, {
+              outputChunk: res.logs.slice(-6000),
+              exitCode: res.info.exitCode
+            });
+          }
+          return res;
+        },
+        (r) => `Read ${r.returnedLines} log line(s) from ${r.info.procId} (status=${r.info.status}).`,
+        (r) => ({ procId: r.info.procId, status: r.info.status, returnedLines: r.returnedLines })
+      )
+  );
+
+  // 22. proc_stop
+  server.registerTool(
+    "proc_stop",
+    {
+      title: "Stop Background Process",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Terminates a managed background process and its child process tree by proc_id.",
+      inputSchema: {
+        proc_id: z.string().min(1).describe("The proc_id to terminate."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "proc_stop",
+        undefined,
+        () => getProcessManager().stop(args.proc_id),
+        (r) => `Stopped background process ${r.procId} (status=${r.status}).`,
+        (r) => ({ procId: r.procId, status: r.status })
+      )
+  );
+
+  // 23. browser_screenshot
+  server.registerTool(
+    "browser_screenshot",
+    {
+      title: "Capture Headless Browser Screenshot",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Opens a local or remote web URL in headless Chrome/Edge, captures a PNG screenshot (returned inline as an image), and collects browser console errors.",
+      inputSchema: {
+        url: z.string().min(1).describe("Target URL to open (e.g. localhost dev server)."),
+        width: z.number().int().min(320).max(2560).optional().default(1280),
+        height: z.number().int().min(240).max(2160).optional().default(800),
+        full_page: z.boolean().optional().default(false).describe("Capture full scrollable page height."),
+        wait_ms: z.number().int().min(0).max(10000).optional().default(800).describe("Extra settle time after load."),
+        save_path: z.string().optional().describe("Optional absolute file path to also save the PNG."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    async (args) => {
+      try {
+        const res = await captureBrowserScreenshot(
+          {
+            url: args.url,
+            width: args.width,
+            height: args.height,
+            fullPage: args.full_page,
+            waitMs: args.wait_ms,
+            savePath: args.save_path
+          },
+          deps.config.allowedRoots
+        );
+        deps.auditLogger.log(authContext, {
+          tool: "browser_screenshot",
+          outcome: "success",
+          details: { url: res.url, bytes: res.bytes, errorCount: res.errors.length }
+        });
+        const meta = {
+          url: res.url,
+          title: res.title,
+          width: res.width,
+          height: res.height,
+          fullPage: res.fullPage,
+          savedPath: res.savedPath ?? null,
+          bytes: res.bytes,
+          errors: res.errors,
+          consoleMessages: res.consoleMessages
+        };
+        return {
+          content: [
+            {
+              type: "image" as const,
+              data: res.base64Png,
+              mimeType: "image/png"
+            },
+            {
+              type: "text" as const,
+              text: `Captured screenshot of ${res.url} (${res.width}x${res.height}, ${res.bytes} bytes, ${res.errors.length} console error(s)).\n\n${JSON.stringify(meta, null, 2)}`
+            }
+          ]
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "browser_screenshot",
+          outcome: "error",
+          details: { url: args.url, error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 24. checkpoint_create
+  server.registerTool(
+    "checkpoint_create",
+    {
+      title: "Create File Checkpoint Snapshot",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Snapshots specified files or directories locally before a risky refactor so they can be restored even without Git.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the workspace directory."),
+        paths: z.array(z.string().min(1)).min(1).max(100).describe("Relative or absolute file/folder paths to snapshot."),
+        label: z.string().max(120).optional().describe("Optional checkpoint description."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "checkpoint_create",
+        args.working_dir,
+        () =>
+          getCheckpointManager().create({
+            workingDir: args.working_dir,
+            paths: args.paths,
+            label: args.label
+          }),
+        (r) => `Created checkpoint ${r.checkpointId} with ${r.files.length} tracked file(s).`,
+        (r) => ({ checkpointId: r.checkpointId, fileCount: r.files.length })
+      )
+  );
+
+  // 25. checkpoint_restore
+  server.registerTool(
+    "checkpoint_restore",
+    {
+      title: "Restore File Checkpoint Snapshot",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Restores files back to a previously created checkpoint_id snapshot.",
+      inputSchema: {
+        checkpoint_id: z.string().min(1).describe("The checkpoint_id returned by checkpoint_create."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "checkpoint_restore",
+        undefined,
+        () => getCheckpointManager().restore(args.checkpoint_id),
+        (r) => `Restored checkpoint ${r.checkpointId} (${r.restoredCount} restored, ${r.removedCount} removed).`,
+        (r) => ({ checkpointId: r.checkpointId, restoredCount: r.restoredCount, removedCount: r.removedCount })
+      )
+  );
+
+  // 26. git_commit
+  server.registerTool(
+    "git_commit",
+    {
+      title: "Stage & Commit Git Changes",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Stages specified files (or all changes by default) and creates a Git commit in the target repository.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the Git repository."),
+        message: z.string().min(1).max(500).describe("Git commit message."),
+        files: z.array(z.string().min(1)).optional().describe("Optional relative file paths to stage instead of all."),
+        stage_all: z.boolean().optional().default(true).describe("Stage all changes (git add -A) when files is omitted."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "git_commit",
+        args.working_dir,
+        () =>
+          deps.gitInspector.commit({
+            workingDir: args.working_dir,
+            message: args.message,
+            files: args.files,
+            stageAll: args.stage_all
+          }),
+        (r) => `Committed ${r.commitHash || "changes"} in ${r.workingDir}.`,
+        (r) => ({ commitHash: r.commitHash })
+      )
+  );
+
+  // 27. git_revert
+  server.registerTool(
+    "git_revert",
+    {
+      title: "Revert Single File in Git",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Reverts a tracked file back to HEAD, or unstages/deletes an untracked file.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the Git repository."),
+        file: z.string().min(1).describe("Relative file path inside the repository."),
+        delete_untracked: z.boolean().optional().default(false).describe("Delete the file if it is not tracked in HEAD."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "git_revert",
+        args.working_dir,
+        () =>
+          deps.gitInspector.revert({
+            workingDir: args.working_dir,
+            file: args.file,
+            deleteUntracked: args.delete_untracked
+          }),
+        (r) => `Git revert (${r.action}) completed for ${r.file}.`,
+        (r) => ({ file: r.file, action: r.action })
+      )
+  );
+
+  // 28. adb_devices
+  server.registerTool(
+    "adb_devices",
+    {
+      title: "List Connected ADB Devices",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists connected Android devices and emulators via local adb (devices -l).",
+      inputSchema: {
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    () =>
+      runAudited(
+        "adb_devices",
+        undefined,
+        () => adbListDevices(),
+        (r) => `Found ${r.devices.length} ADB device(s).`,
+        (r) => ({ count: r.devices.length })
+      )
+  );
+
+  // 29. adb_logcat
+  server.registerTool(
+    "adb_logcat",
+    {
+      title: "Read Android ADB Logcat",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Fetches recent Android logcat lines non-blockingly, optionally scoped by package_name PID or text filter.",
+      inputSchema: {
+        serial: z.string().optional().describe("Optional device serial when multiple devices are connected."),
+        package_name: z.string().optional().describe("Optional Android package name to filter by its active PID."),
+        filter: z.string().optional().describe("Optional case-insensitive keyword filter."),
+        lines: z.number().int().min(10).max(1000).optional().default(150),
+        clear: z.boolean().optional().default(false).describe("If true, clears the logcat buffer instead of reading."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_logcat",
+        undefined,
+        () =>
+          adbReadLogcat({
+            serial: args.serial,
+            packageName: args.package_name,
+            filter: args.filter,
+            lines: args.lines,
+            clear: args.clear
+          }),
+        (r) => `Fetched ${r.linesReturned} logcat line(s)${r.pid ? ` (pid=${r.pid})` : ""}.`,
+        (r) => ({ linesReturned: r.linesReturned, pid: r.pid })
+      )
+  );
+
+  // 30. adb_install
+  server.registerTool(
+    "adb_install",
+    {
+      title: "Install APK via ADB",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Installs a local APK onto a connected Android device via adb install.",
+      inputSchema: {
+        apk_path: z.string().min(1).describe("Absolute path to the local .apk file."),
+        serial: z.string().optional().describe("Optional target device serial."),
+        replace: z.boolean().optional().default(true).describe("Pass -r to replace existing app."),
+        grant_permissions: z.boolean().optional().default(false).describe("Pass -g to grant runtime permissions."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_install",
+        args.apk_path,
+        () =>
+          adbInstallApk(
+            {
+              apkPath: args.apk_path,
+              serial: args.serial,
+              replace: args.replace,
+              grantPermissions: args.grant_permissions
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Installed APK ${r.apkPath}.`,
+        (r) => ({ apkPath: r.apkPath })
+      )
+  );
+
+  // 31. adb_screencap
+  server.registerTool(
+    "adb_screencap",
+    {
+      title: "Capture Android Device Screenshot",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Captures the current screen of a connected Android device via adb screencap and returns the PNG inline.",
+      inputSchema: {
+        serial: z.string().optional().describe("Optional target device serial."),
+        save_path: z.string().optional().describe("Optional absolute file path to also save the PNG."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    async (args) => {
+      try {
+        const res = await adbCaptureScreen(
+          { serial: args.serial, savePath: args.save_path },
+          deps.config.allowedRoots
+        );
+        deps.auditLogger.log(authContext, {
+          tool: "adb_screencap",
+          outcome: "success",
+          details: { serial: res.serial, bytes: res.bytes, savedPath: res.savedPath }
+        });
+        return {
+          content: [
+            {
+              type: "image" as const,
+              data: res.base64Png,
+              mimeType: "image/png"
+            },
+            {
+              type: "text" as const,
+              text: `Captured Android screenshot (${res.bytes} bytes)${res.savedPath ? ` saved to ${res.savedPath}` : ""}.`
+            }
+          ]
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "adb_screencap",
+          outcome: "error",
+          details: { error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 32. clipboard_read
+  server.registerTool(
+    "clipboard_read",
+    {
+      title: "Read Windows Clipboard",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Reads current plain text from the local Windows clipboard (UTF-8).",
+      inputSchema: {
+        max_chars: z.number().int().min(200).max(100000).optional().default(24000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "clipboard_read",
+        undefined,
+        () => readWindowsClipboard(args.max_chars),
+        (r) => `Read ${r.length} char(s) from Windows clipboard${r.truncated ? " (truncated)" : ""}.`,
+        (r) => ({ length: r.length, truncated: r.truncated })
+      )
+  );
+
+  // 33. clipboard_write
+  server.registerTool(
+    "clipboard_write",
+    {
+      title: "Write Windows Clipboard",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Writes UTF-8 text directly into the local Windows clipboard.",
+      inputSchema: {
+        text: z.string().describe("Text to copy into the Windows clipboard."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "clipboard_write",
+        undefined,
+        () => writeWindowsClipboard(args.text),
+        (r) => `Copied ${r.bytesWritten} bytes to Windows clipboard.`,
+        (r) => ({ bytesWritten: r.bytesWritten })
+      )
+  );
+
+  return server;
+}
