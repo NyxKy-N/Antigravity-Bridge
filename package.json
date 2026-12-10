@@ -11,6 +11,7 @@
     "build": "tsc -p tsconfig.json",
     "build:ui": "vite build --config workbench-ui/vite.config.ts",
     "build:gui": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-gui.ps1",
+    "build:gui:restart": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-gui.ps1 -Restart",
     "build:all": "pnpm build && pnpm build:ui && pnpm build:gui",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev:http": "tsx src/index.ts --transport http",

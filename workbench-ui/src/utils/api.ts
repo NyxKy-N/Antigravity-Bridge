@@ -10,6 +10,7 @@ export interface HostBridgeState {
   statusText?: string;
   tunnelToolReady?: boolean;
   tunnelToolLabel?: string;
+  windowMaximized?: boolean;
 }
 
 interface WebView2Global {

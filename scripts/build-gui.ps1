@@ -3,10 +3,20 @@
     Compiles gui\AntigravityBridgeGui.cs into AntigravityBridgeGUI.exe using Windows built-in csc.exe.
 #>
 param(
-    [switch]$CreateDesktopShortcut
+    [switch]$CreateDesktopShortcut,
+    [switch]$Restart
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($Restart) {
+    $running = Get-Process -Name "AntigravityBridgeGUI" -ErrorAction SilentlyContinue
+    if ($running) {
+        Write-Host "Stopping running AntigravityBridgeGUI.exe before rebuild ..." -ForegroundColor Yellow
+        $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 500
+    }
+}
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $SourceFile = Join-Path $ProjectRoot "gui\AntigravityBridgeGui.cs"
 $BuildInfoFile = Join-Path $ProjectRoot "gui\BuildInfo.g.cs"
@@ -121,4 +131,9 @@ if ($CreateDesktopShortcut) {
     $sc.Description = "Antigravity Bridge MCP Desktop Launcher"
     $sc.Save()
     Write-Host "Created desktop shortcut: $shortcutPath" -ForegroundColor Green
+}
+
+if ($Restart) {
+    Write-Host "Launching rebuilt $OutExe ..." -ForegroundColor Cyan
+    Start-Process -FilePath $OutExe -WorkingDirectory $ProjectRoot
 }

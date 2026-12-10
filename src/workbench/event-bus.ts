@@ -27,6 +27,9 @@ export interface WorkbenchToolEvent {
   outputStream?: string;
   exitCode?: number | null;
   diff?: WorkbenchEventDiff;
+  hasImage?: boolean;
+  checkpointId?: string;
+  procId?: string;
   error?: string;
 }
 
@@ -48,6 +51,8 @@ export type WorkbenchStreamMessage =
 type StreamListener = (msg: WorkbenchStreamMessage) => void;
 
 const MAX_EVENTS = 200;
+const MAX_PERSISTED_EVENTS = 100;
+const MAX_EVENT_IMAGES = 16;
 const MAX_RECENT_WORKSPACES = 12;
 const MAX_OUTPUT_STREAM_CHARS = 12_000;
 
@@ -75,8 +80,11 @@ function sanitizePreviewValue(value: unknown, depth = 0): unknown {
 
 export class WorkbenchEventBus {
   private readonly events: WorkbenchToolEvent[] = [];
+  private readonly eventImages = new Map<string, Buffer>();
   private readonly listeners = new Set<StreamListener>();
   private readonly statePath?: string;
+  private readonly historyPath?: string;
+  private persistHistoryTimer?: NodeJS.Timeout;
   private currentWorkspace: string;
   private recentWorkspaces: string[] = [];
 
@@ -86,7 +94,9 @@ export class WorkbenchEventBus {
     this.recentWorkspaces = [fallback];
     if (dataDir) {
       this.statePath = path.join(dataDir, "workbench-state.json");
+      this.historyPath = path.join(dataDir, "activity-history.json");
       this.loadPersistedWorkspaces();
+      this.loadPersistedHistory();
     }
   }
 
@@ -126,6 +136,53 @@ export class WorkbenchEventBus {
       }
     } catch {
       // Ignore malformed workbench-state.json
+    }
+  }
+
+  private loadPersistedHistory(): void {
+    if (!this.historyPath || !fs.existsSync(this.historyPath)) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.historyPath, "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return;
+      for (const item of parsed.slice(-MAX_PERSISTED_EVENTS)) {
+        if (item && typeof item === "object" && typeof (item as WorkbenchToolEvent).id === "string") {
+          const evt = { ...(item as WorkbenchToolEvent) };
+          // In-memory screenshot buffers do not survive process restarts
+          if (evt.hasImage) evt.hasImage = false;
+          if (evt.status === "running") evt.status = "error";
+          this.events.push(evt);
+        }
+      }
+    } catch {
+      // Ignore malformed activity-history.json
+    }
+  }
+
+  private schedulePersistHistory(): void {
+    if (!this.historyPath) return;
+    if (this.persistHistoryTimer) {
+      clearTimeout(this.persistHistoryTimer);
+    }
+    this.persistHistoryTimer = setTimeout(() => {
+      this.persistHistoryTimer = undefined;
+      this.persistHistoryNow();
+    }, 350);
+    this.persistHistoryTimer.unref?.();
+  }
+
+  private persistHistoryNow(): void {
+    if (!this.historyPath) return;
+    try {
+      fs.mkdirSync(path.dirname(this.historyPath), { recursive: true });
+      const snapshot = this.events.slice(-MAX_PERSISTED_EVENTS).map((e) => ({
+        ...e,
+        hasImage: false
+      }));
+      const tmp = `${this.historyPath}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(snapshot), "utf8");
+      fs.renameSync(tmp, this.historyPath);
+    } catch {
+      // Ignore persistence failures
     }
   }
 
@@ -189,6 +246,26 @@ export class WorkbenchEventBus {
 
   clearEvents(): void {
     this.events.length = 0;
+    this.eventImages.clear();
+    this.persistHistoryNow();
+  }
+
+  setEventImage(eventId: string, pngBuffer: Buffer): void {
+    const event = this.events.find((e) => e.id === eventId);
+    if (!event) return;
+    this.eventImages.set(eventId, pngBuffer);
+    if (this.eventImages.size > MAX_EVENT_IMAGES) {
+      const oldestKey = this.eventImages.keys().next().value;
+      if (oldestKey) {
+        this.eventImages.delete(oldestKey);
+      }
+    }
+    event.hasImage = true;
+    this.broadcast({ type: "tool_update", event });
+  }
+
+  getEventImage(eventId: string): Buffer | undefined {
+    return this.eventImages.get(eventId);
   }
 
   subscribe(listener: StreamListener): () => void {
@@ -232,7 +309,10 @@ export class WorkbenchEventBus {
 
     this.events.push(event);
     if (this.events.length > MAX_EVENTS) {
-      this.events.splice(0, this.events.length - MAX_EVENTS);
+      const removed = this.events.splice(0, this.events.length - MAX_EVENTS);
+      for (const r of removed) {
+        this.eventImages.delete(r.id);
+      }
     }
 
     if (params.workingDir) {
@@ -251,6 +331,8 @@ export class WorkbenchEventBus {
       diff?: WorkbenchEventDiff;
       outputChunk?: string;
       exitCode?: number | null;
+      checkpointId?: string;
+      procId?: string;
     }
   ): void {
     const event = this.events.find((e) => e.id === id);
@@ -267,6 +349,12 @@ export class WorkbenchEventBus {
     }
     if (update.exitCode !== undefined) {
       event.exitCode = update.exitCode;
+    }
+    if (update.checkpointId !== undefined) {
+      event.checkpointId = update.checkpointId;
+    }
+    if (update.procId !== undefined) {
+      event.procId = update.procId;
     }
     if (update.outputChunk) {
       const next = (event.outputStream ?? "") + update.outputChunk;
@@ -312,6 +400,7 @@ export class WorkbenchEventBus {
     }
 
     this.broadcast({ type: "tool_end", event });
+    this.schedulePersistHistory();
 
     if (
       update.status === "success" &&

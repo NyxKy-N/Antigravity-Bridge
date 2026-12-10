@@ -21,7 +21,23 @@ export interface WorkbenchToolEvent {
   outputStream?: string;
   exitCode?: number | null;
   diff?: WorkbenchEventDiff;
+  hasImage?: boolean;
+  checkpointId?: string;
+  procId?: string;
   error?: string;
+}
+
+export interface ManagedProcessInfo {
+  procId: string;
+  name?: string;
+  pid: number | null;
+  command: string;
+  workingDir: string;
+  status: "running" | "exited" | "stopped" | "error";
+  startedAt: string;
+  endedAt?: string;
+  exitCode?: number | null;
+  bufferedLines: number;
 }
 
 export interface ParsedGitFile {

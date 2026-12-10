@@ -2,14 +2,24 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   ArrowDown,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Cpu,
   FileDiff,
   FolderOpen,
+  Maximize2,
+  Minimize2,
+  Minus,
   Radio,
+  RefreshCw,
   Shield,
+  SlidersHorizontal,
   Sparkles,
-  Trash2
+  Square,
+  Trash2,
+  X
 } from "lucide-react";
-import { ActivityItem, ExploreGroup } from "./components/ActivityCard";
+import { ActivityItem, ExploreGroup, type ExpandSignal } from "./components/ActivityCard";
 import { BridgeOAuthPanel } from "./components/BridgeOAuthPanel";
 import { ChangesView } from "./components/ChangesView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -21,12 +31,15 @@ import {
   relativeToWorkspace,
   type GitState,
   type MainTab,
+  type ManagedProcessInfo,
   type SessionFileChange,
   type StreamFilter,
   type WorkbenchToolEvent
 } from "./types";
 import {
   api,
+  isEmbeddedWebView,
+  postHostMessage,
   setCsrfToken,
   subscribeHostMessages,
   type HostBridgeState
@@ -90,11 +103,13 @@ function groupEventsIntoTimeline(events: WorkbenchToolEvent[], filter: StreamFil
 }
 
 export default function App() {
+  const embedded = isEmbeddedWebView();
   const [activeTab, setActiveTab] = useState<MainTab>("stream");
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
   const [workspace, setWorkspace] = useState("");
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [events, setEvents] = useState<WorkbenchToolEvent[]>([]);
+  const [processes, setProcesses] = useState<ManagedProcessInfo[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
   const [hostState, setHostState] = useState<HostBridgeState>({});
   const [gitState, setGitState] = useState<GitState>({
@@ -113,6 +128,14 @@ export default function App() {
     onConfirm: () => {}
   });
   const [autoFollow, setAutoFollow] = useState(true);
+  const [expandSignal, setExpandSignal] = useState<ExpandSignal>({ mode: "collapse", seq: 0 });
+  const [lightbox, setLightbox] = useState<{ url: string; title: string } | null>(null);
+  const [procModal, setProcModal] = useState<{
+    procId: string;
+    info?: ManagedProcessInfo;
+    logs: string;
+    loading: boolean;
+  } | null>(null);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef(workspace);
@@ -146,6 +169,15 @@ export default function App() {
     []
   );
 
+  const refreshProcesses = useCallback(async () => {
+    try {
+      const res = await api<{ processes: ManagedProcessInfo[] }>("/api/workbench/processes");
+      setProcesses(Array.isArray(res.processes) ? res.processes : []);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const refreshGit = useCallback(async (targetDir?: string) => {
     const dir = targetDir || workspaceRef.current;
     if (!dir) return;
@@ -173,11 +205,13 @@ export default function App() {
         currentWorkspace: string;
         recentWorkspaces: string[];
         events: WorkbenchToolEvent[];
+        processes?: ManagedProcessInfo[];
       }>("/api/workbench/state");
       if (data.csrfToken) setCsrfToken(data.csrfToken);
       setWorkspace(data.currentWorkspace || "");
       setRecentWorkspaces(Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : []);
       setEvents(Array.isArray(data.events) ? data.events : []);
+      if (Array.isArray(data.processes)) setProcesses(data.processes);
       if (data.currentWorkspace) {
         void refreshGit(data.currentWorkspace);
       }
@@ -191,8 +225,11 @@ export default function App() {
     const unsubHost = subscribeHostMessages((msg) => {
       setHostState((prev) => ({ ...prev, ...msg }));
     });
+    if (embedded) {
+      postHostMessage("get_bridge_status");
+    }
     return unsubHost;
-  }, [loadInitialState]);
+  }, [loadInitialState, embedded]);
 
   // SSE Real-time subscription with auto-reconnect
   useEffect(() => {
@@ -238,6 +275,12 @@ export default function App() {
             data.event
           ) {
             upsertEvent(data.event);
+            if (
+              data.event.tool === "proc_start" ||
+              data.event.tool === "proc_stop"
+            ) {
+              void refreshProcesses();
+            }
           } else if (data.type === "workspace_changed" && data.workspace) {
             setWorkspace(data.workspace);
             if (Array.isArray(data.recentWorkspaces)) {
@@ -259,7 +302,7 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       es?.close();
     };
-  }, [refreshGit]);
+  }, [refreshGit, refreshProcesses]);
 
   // Auto-follow bottom of stream when active
   useEffect(() => {
@@ -326,6 +369,72 @@ export default function App() {
     }
   };
 
+  const handleRestoreCheckpoint = (checkpointId: string) => {
+    requestConfirm({
+      title: "还原安全快照",
+      message: `确定要将文件还原到快照 ${checkpointId} 时的状态吗？这会覆盖快照后对这些文件的修改。`,
+      confirmLabel: "立即还原",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          const res = await api<{ restoredCount: number; removedCount: number }>(
+            `/api/workbench/checkpoints/${encodeURIComponent(checkpointId)}/restore`,
+            { method: "POST" }
+          );
+          notify(`已还原快照（恢复 ${res.restoredCount} 个，清理 ${res.removedCount} 个文件）`);
+          void refreshGit();
+        } catch (err) {
+          notify(err instanceof Error ? err.message : "还原快照失败", "err");
+        }
+      }
+    });
+  };
+
+  const handleInspectProcess = async (procId: string) => {
+    setProcModal({ procId, logs: "", loading: true });
+    try {
+      const res = await api<{ info: ManagedProcessInfo; logs: string }>(
+        `/api/workbench/processes/${encodeURIComponent(procId)}/logs?tail=200`
+      );
+      setProcModal({ procId, info: res.info, logs: res.logs || "(暂无输出)", loading: false });
+    } catch (err) {
+      setProcModal({
+        procId,
+        logs: err instanceof Error ? err.message : "读取日志失败",
+        loading: false
+      });
+    }
+  };
+
+  const handleStopProcess = async (procId: string) => {
+    try {
+      await api(`/api/workbench/processes/${encodeURIComponent(procId)}/stop`, {
+        method: "POST"
+      });
+      notify(`已停止后台进程 ${procId}`);
+      void refreshProcesses();
+      if (procModal?.procId === procId) {
+        void handleInspectProcess(procId);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "停止进程失败", "err");
+    }
+  };
+
+  const handleCopyDiff = async (diffText: string) => {
+    try {
+      await navigator.clipboard.writeText(diffText);
+      notify("已复制 Diff 补丁到剪贴板");
+    } catch {
+      notify("复制失败", "err");
+    }
+  };
+
+  const runningProcesses = useMemo(
+    () => processes.filter((p) => p.status === "running"),
+    [processes]
+  );
+
   const sessionFiles = useMemo<SessionFileChange[]>(() => {
     const map = new Map<string, SessionFileChange>();
     for (const evt of events) {
@@ -376,10 +485,22 @@ export default function App() {
     [events, streamFilter]
   );
 
+  const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0 || !embedded) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, select, input, a, [role='button']")) return;
+    if (e.detail >= 2) {
+      postHostMessage("toggle_maximize");
+    } else {
+      postHostMessage("start_window_drag");
+    }
+  };
+
   return (
     <div className="ag-shell">
-      <header className="ag-topbar">
+      <header className={`ag-topbar ${embedded ? "is-embedded" : ""}`} onMouseDown={handleTopbarMouseDown}>
         <div className="ag-brand">
+          <img src="/favicon.ico" className="ag-brand-icon" alt="" />
           <span className={`ag-live-dot ${sseConnected ? (totalStats.running > 0 ? "busy" : "online") : "offline"}`} />
           <span className="ag-brand-name">Antigravity</span>
           <span className="ag-brand-tag">Live</span>
@@ -426,6 +547,18 @@ export default function App() {
         </nav>
 
         <div className="ag-topbar-right">
+          {runningProcesses.length > 0 && (
+            <button
+              type="button"
+              className="ag-proc-pill"
+              title="查看运行中的后台进程日志"
+              onClick={() => void handleInspectProcess(runningProcesses[0].procId)}
+            >
+              <Cpu size={13} className="spin" />
+              <span>{runningProcesses.length} 进程</span>
+            </button>
+          )}
+
           {(totalStats.added > 0 || totalStats.removed > 0) && (
             <button
               type="button"
@@ -452,6 +585,52 @@ export default function App() {
                   </option>
                 ))}
               </select>
+            </div>
+          )}
+
+          {embedded && (
+            <div className="ag-win-controls">
+              <button
+                type="button"
+                className="ag-win-tool-btn"
+                title="切换到原生桥接控制台"
+                onClick={() => postHostMessage("switch_to_bridge")}
+              >
+                <SlidersHorizontal size={13} />
+              </button>
+              <button
+                type="button"
+                className="ag-win-tool-btn"
+                title="刷新工作台"
+                onClick={() => window.location.reload()}
+              >
+                <RefreshCw size={13} />
+              </button>
+              <span className="ag-win-sep" />
+              <button
+                type="button"
+                className="ag-win-btn"
+                title="最小化"
+                onClick={() => postHostMessage("window_minimize")}
+              >
+                <Minus size={14} />
+              </button>
+              <button
+                type="button"
+                className="ag-win-btn"
+                title={hostState.windowMaximized ? "还原" : "最大化"}
+                onClick={() => postHostMessage("toggle_maximize")}
+              >
+                {hostState.windowMaximized ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+              </button>
+              <button
+                type="button"
+                className="ag-win-btn close"
+                title="关闭"
+                onClick={() => postHostMessage("window_close")}
+              >
+                <X size={14} />
+              </button>
             </div>
           )}
         </div>
@@ -491,13 +670,31 @@ export default function App() {
                   {sseConnected ? "实时监听中" : "重连中..."}
                 </span>
                 {events.length > 0 && (
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    onClick={() => void handleClearEvents()}
-                  >
-                    <Trash2 size={13} /> 清空
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      title="全部展开卡片与 Diff"
+                      onClick={() => setExpandSignal((s) => ({ mode: "expand", seq: s.seq + 1 }))}
+                    >
+                      <ChevronsUpDown size={13} /> 展开
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      title="全部折叠卡片与 Diff"
+                      onClick={() => setExpandSignal((s) => ({ mode: "collapse", seq: s.seq + 1 }))}
+                    >
+                      <ChevronsDownUp size={13} /> 折叠
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => void handleClearEvents()}
+                    >
+                      <Trash2 size={13} /> 清空
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -527,7 +724,13 @@ export default function App() {
                       key={block.key}
                       event={block.event}
                       workspace={workspace}
+                      expandSignal={expandSignal}
                       onOpenInIde={(p) => void handleOpenInIde(p)}
+                      onPreviewImage={(url, title) => setLightbox({ url, title })}
+                      onRestoreCheckpoint={handleRestoreCheckpoint}
+                      onInspectProcess={(id) => void handleInspectProcess(id)}
+                      onStopProcess={(id) => void handleStopProcess(id)}
+                      onCopyDiff={(txt) => void handleCopyDiff(txt)}
                     />
                   )
                 )}
@@ -563,6 +766,65 @@ export default function App() {
           />
         )}
       </main>
+
+      {lightbox && (
+        <div className="modal-backdrop" onClick={() => setLightbox(null)}>
+          <div className="ag-lightbox-card" onClick={(e) => e.stopPropagation()}>
+            <div className="ag-lightbox-head">
+              <span>{lightbox.title}</span>
+              <button type="button" className="ag-icon-btn" onClick={() => setLightbox(null)}>
+                <X size={15} />
+              </button>
+            </div>
+            <img src={lightbox.url} alt={lightbox.title} className="ag-lightbox-img" />
+          </div>
+        </div>
+      )}
+
+      {procModal && (
+        <div className="modal-backdrop" onClick={() => setProcModal(null)}>
+          <div className="ag-proc-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="ag-lightbox-head">
+              <div className="ag-proc-modal-title">
+                <Cpu size={14} />
+                <span>{procModal.info?.name || procModal.procId}</span>
+                {procModal.info && (
+                  <span className={`bridge-status-tag ${procModal.info.status === "running" ? "ok" : "muted"}`}>
+                    {procModal.info.status}
+                  </span>
+                )}
+              </div>
+              <div className="ag-head-actions">
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => void handleInspectProcess(procModal.procId)}
+                >
+                  <RefreshCw size={12} /> 刷新
+                </button>
+                {procModal.info?.status === "running" && (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => void handleStopProcess(procModal.procId)}
+                  >
+                    <Square size={12} /> 停止进程
+                  </button>
+                )}
+                <button type="button" className="ag-icon-btn" onClick={() => setProcModal(null)}>
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+            {procModal.info?.command && (
+              <div className="ag-proc-modal-cmd mono">{procModal.info.command}</div>
+            )}
+            <pre className="ag-proc-modal-logs">
+              {procModal.loading ? "加载日志中..." : procModal.logs}
+            </pre>
+          </div>
+        </div>
+      )}
 
       <div className="ag-toast-stack">
         {toasts.map((t) => (

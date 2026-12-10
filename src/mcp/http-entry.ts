@@ -149,16 +149,17 @@ export function createHttpApp(deps: McpBridgeDeps): HttpBridgeApp {
     exposedHeaders: ["Mcp-Session-Id", "WWW-Authenticate"]
   });
   app.use(["/health", "/mcp", "/oauth", "/.well-known"], publicMcpCors);
-  app.use(express.json({ limit: "2mb" }));
+  app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: false }));
 
-  // Persistent bounded HTTP trace logger (skip noisy local workbench assets/polling)
+  // Persistent bounded HTTP trace logger (skip noisy local workbench assets/polling & internal keepalive)
   app.use((req: Request, res: Response, next) => {
     if (
       req.path === "/" ||
       req.path === "/ui" ||
       req.path.startsWith("/ui/") ||
-      req.path.startsWith("/api/workbench")
+      req.path.startsWith("/api/workbench") ||
+      req.header("x-bridge-keepalive") === "1"
     ) {
       next();
       return;
@@ -235,6 +236,8 @@ export function createHttpApp(deps: McpBridgeDeps): HttpBridgeApp {
   const authMiddleware = createAuthMiddleware(deps.config, oauthStore);
 
   app.post("/mcp", authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Accel-Buffering", "no");
     const startMs = Date.now();
     const rpcBody = req.body as Record<string, unknown> | undefined;
     const rpcMethod = typeof rpcBody?.method === "string" ? rpcBody.method : "unknown";
@@ -412,6 +415,7 @@ export function createHttpApp(deps: McpBridgeDeps): HttpBridgeApp {
   });
 
   const methodNotAllowed = (_req: Request, res: Response) => {
+    res.setHeader("Allow", "POST, DELETE");
     res.status(405).json({
       jsonrpc: "2.0",
       error: {
@@ -434,14 +438,25 @@ export function startHttpServer(deps: McpBridgeDeps): Promise<http.Server> {
   const { app } = createHttpApp(deps);
   return new Promise((resolve, reject) => {
     const server = app.listen(deps.config.port, deps.config.host, () => {
+      // Prevent Node's 5s default keepAliveTimeout from racing with Go-based
+      // reverse proxies (Tailscale Funnel / cloudflared ~90s idle pools).
+      server.keepAliveTimeout = 120_000;
+      server.headersTimeout = 125_000;
+      server.requestTimeout = 0;
+
       const addr = server.address();
       const port = typeof addr === "object" && addr ? addr.port : deps.config.port;
       log.info("Antigravity Bridge MCP HTTP server listening", {
         url: `http://${deps.config.host}:${port}/mcp`,
+        keepAliveTimeoutMs: server.keepAliveTimeout,
         agyFound: deps.runner.isAvailable(),
         ideFound: deps.ideLauncher.isAvailable()
       });
       resolve(server);
+    });
+    server.on("connection", (socket) => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 30_000);
     });
     server.on("error", reject);
   });

@@ -363,6 +363,25 @@ export function createWorkbenchRouter(
   };
 
   // Serve Workbench UI assets (local-only)
+  const serveFavicon = (_req: Request, res: Response): void => {
+    const iconCandidates = [
+      path.resolve(__dirname, "..", "..", "gui", "app-icon.ico"),
+      path.resolve(process.cwd(), "gui", "app-icon.ico")
+    ];
+    for (const iconPath of iconCandidates) {
+      if (fs.existsSync(iconPath) && fs.statSync(iconPath).isFile()) {
+        res.setHeader("Content-Type", "image/x-icon");
+        res.setHeader("Cache-Control", "no-cache");
+        res.sendFile(iconPath);
+        return;
+      }
+    }
+    res.status(204).end();
+  };
+
+  router.get("/favicon.ico", requireLocalAccess, serveFavicon);
+  router.get("/ui/favicon.ico", requireLocalAccess, serveFavicon);
+
   router.get("/", requireLocalAccess, (_req, res) => {
     res.redirect("/ui");
   });
@@ -402,6 +421,7 @@ export function createWorkbenchRouter(
       recentWorkspaces: bus?.getRecentWorkspaces() ?? [process.cwd()],
       events: bus?.getEvents(120) ?? [],
       tasks: deps.taskManager.listTasks(30),
+      processes: deps.processManager?.list() ?? [],
       health: {
         status: "ok",
         agyFound: deps.runner.isAvailable(),
@@ -808,6 +828,74 @@ export function createWorkbenchRouter(
       return;
     }
     res.json({ ok: true, task });
+  });
+
+  router.get("/api/workbench/event-image/:eventId", requireLocalAccess, (req, res) => {
+    const eventId = String(req.params.eventId || "").trim();
+    const buf = deps.workbenchBus?.getEventImage(eventId);
+    if (!buf) {
+      res.status(404).send("Image not found.");
+      return;
+    }
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(buf);
+  });
+
+  router.post("/api/workbench/checkpoints/:checkpointId/restore", requireLocalAccess, (req, res) => {
+    try {
+      if (!deps.checkpointManager) {
+        res.status(400).json({ ok: false, error: "Checkpoint manager not initialized." });
+        return;
+      }
+      const checkpointId = String(req.params.checkpointId || "").trim();
+      const result = deps.checkpointManager.restore(checkpointId);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  });
+
+  router.get("/api/workbench/processes", requireLocalAccess, (_req, res) => {
+    res.json({ processes: deps.processManager?.list() ?? [] });
+  });
+
+  router.get("/api/workbench/processes/:procId/logs", requireLocalAccess, (req, res) => {
+    try {
+      if (!deps.processManager) {
+        res.status(404).json({ error: "Process manager not initialized." });
+        return;
+      }
+      const procId = String(req.params.procId || "").trim();
+      const tailLines = Number.parseInt(String(req.query.tail ?? "120"), 10);
+      const resLogs = deps.processManager.readLogs({
+        procId,
+        tailLines: Number.isFinite(tailLines) ? tailLines : 120
+      });
+      res.json(resLogs);
+    } catch (err) {
+      res.status(404).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post("/api/workbench/processes/:procId/stop", requireLocalAccess, async (req, res) => {
+    try {
+      if (!deps.processManager) {
+        res.status(404).json({ ok: false, error: "Process manager not initialized." });
+        return;
+      }
+      const procId = String(req.params.procId || "").trim();
+      const info = await deps.processManager.stop(procId);
+      res.json({ ok: true, info });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
   });
 
   return router;

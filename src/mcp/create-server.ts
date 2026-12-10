@@ -1005,6 +1005,9 @@ export function createAntigravityMcpServer(
             command: args.command,
             name: args.name
           });
+          if (activeEventId) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, { procId: info.procId });
+          }
           return info;
         },
         (r) => `Started background process ${r.procId} (pid=${r.pid ?? "unknown"}).`,
@@ -1104,6 +1107,9 @@ export function createAntigravityMcpServer(
           },
           deps.config.allowedRoots
         );
+        if (activeEventId) {
+          deps.workbenchBus?.setEventImage(activeEventId, Buffer.from(res.base64Png, "base64"));
+        }
         deps.auditLogger.log(authContext, {
           tool: "browser_screenshot",
           outcome: "success",
@@ -1164,12 +1170,17 @@ export function createAntigravityMcpServer(
       runAudited(
         "checkpoint_create",
         args.working_dir,
-        () =>
-          getCheckpointManager().create({
+        () => {
+          const manifest = getCheckpointManager().create({
             workingDir: args.working_dir,
             paths: args.paths,
             label: args.label
-          }),
+          });
+          if (activeEventId) {
+            deps.workbenchBus?.recordToolUpdate(activeEventId, { checkpointId: manifest.checkpointId });
+          }
+          return manifest;
+        },
         (r) => `Created checkpoint ${r.checkpointId} with ${r.files.length} tracked file(s).`,
         (r) => ({ checkpointId: r.checkpointId, fileCount: r.files.length })
       )
@@ -1371,6 +1382,9 @@ export function createAntigravityMcpServer(
           { serial: args.serial, savePath: args.save_path },
           deps.config.allowedRoots
         );
+        if (activeEventId) {
+          deps.workbenchBus?.setEventImage(activeEventId, Buffer.from(res.base64Png, "base64"));
+        }
         deps.auditLogger.log(authContext, {
           tool: "adb_screencap",
           outcome: "success",

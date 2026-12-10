@@ -707,6 +707,11 @@ namespace AntigravityBridgeGui
         public bool minimizeToTrayOnClose = false;
         public bool localHttpOnly = false;
         public string tunnelMode = "tailscale";
+        public int windowWidth = 1240;
+        public int windowHeight = 800;
+        public int windowX = -32000;
+        public int windowY = -32000;
+        public bool windowMaximized = false;
     }
 
     public sealed class SecretsData
@@ -734,12 +739,12 @@ namespace AntigravityBridgeGui
         private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "AntigravityBridgeGUI";
 
-        private static readonly Color BgRoot = Color.FromArgb(13, 17, 23);
-        private static readonly Color BgTitlebar = Color.FromArgb(17, 22, 30);
-        private static readonly Color BgHero = Color.FromArgb(20, 27, 36);
-        private static readonly Color BgCard = Color.FromArgb(22, 29, 38);
-        private static readonly Color BgInput = Color.FromArgb(11, 15, 20);
-        private static readonly Color BorderColor = Color.FromArgb(44, 54, 67);
+        private static readonly Color BgRoot = Color.FromArgb(9, 12, 18);
+        private static readonly Color BgTitlebar = Color.FromArgb(11, 15, 22);
+        private static readonly Color BgHero = Color.FromArgb(16, 21, 30);
+        private static readonly Color BgCard = Color.FromArgb(18, 24, 34);
+        private static readonly Color BgInput = Color.FromArgb(10, 14, 20);
+        private static readonly Color BorderColor = Color.FromArgb(34, 42, 56);
         private static readonly Color TextPrimary = Color.FromArgb(230, 237, 243);
         private static readonly Color TextMuted = Color.FromArgb(139, 148, 158);
         private static readonly Color AccentGreen = Color.FromArgb(46, 160, 67);
@@ -786,6 +791,7 @@ namespace AntigravityBridgeGui
 
         // UI Controls
         private Panel titleBarPanel;
+        private Panel titleDividerPanel;
         private PictureBox titleIconBox;
         private RoundedButton btnTabWorkbench;
         private RoundedButton btnTabBridge;
@@ -841,6 +847,10 @@ namespace AntigravityBridgeGui
         private ToolStripMenuItem trayCopyUrlItem;
         private ToolStripMenuItem trayCopyPassItem;
         private System.Windows.Forms.Timer geminiWatcherTimer;
+        private System.Windows.Forms.Timer tunnelKeepaliveTimer;
+        private readonly HttpClient keepaliveHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+        private int tunnelKeepaliveInFlight;
+        private int consecutivePublicHealthFailures;
         private Thread showListenerThread;
 
         private Icon baseWindowIcon;
@@ -973,12 +983,12 @@ namespace AntigravityBridgeGui
                 Point pt = PointToClient(new Point(x, y));
 
                 // Keep top-right caption buttons clickable all the way to the corner
-                if (pt.Y <= 38 && pt.X >= ClientSize.Width - 144)
+                if (pt.Y <= 40 && pt.X >= ClientSize.Width - 144)
                 {
                     return;
                 }
 
-                const int grip = 6;
+                const int grip = 8;
                 bool left = pt.X <= grip;
                 bool right = pt.X >= ClientSize.Width - grip;
                 bool top = pt.Y <= grip;
@@ -1010,9 +1020,20 @@ namespace AntigravityBridgeGui
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            Padding desiredPadding = WindowState == FormWindowState.Maximized
+                ? new Padding(0)
+                : new Padding(4);
+            if (Padding != desiredPadding)
+            {
+                Padding = desiredPadding;
+            }
             if (btnMax != null)
             {
                 btnMax.IsMaximized = (WindowState == FormWindowState.Maximized);
+            }
+            if (workbenchHost != null && workbenchHost.IsCoreReady)
+            {
+                PostBridgeStatusToWebView();
             }
             Invalidate();
         }
@@ -1029,21 +1050,75 @@ namespace AntigravityBridgeGui
 
         private void BuildIcons()
         {
+            baseWindowIcon = null;
             try
             {
-                baseWindowIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                string[] candidates = new string[]
+                {
+                    Path.Combine(projectRoot, @"gui\app-icon.ico"),
+                    Path.Combine(Application.StartupPath, @"gui\app-icon.ico")
+                };
+                foreach (string icoPath in candidates)
+                {
+                    if (File.Exists(icoPath))
+                    {
+                        using (FileStream fs = File.OpenRead(icoPath))
+                        {
+                            baseWindowIcon = new Icon(fs);
+                        }
+                        break;
+                    }
+                }
             }
             catch
             {
                 baseWindowIcon = null;
             }
-            iconGray = CreateStatusIcon(Color.FromArgb(139, 148, 158));
-            iconAmber = CreateStatusIcon(AccentAmber);
-            iconGreen = CreateStatusIcon(AccentGreen);
+
+            if (baseWindowIcon == null)
+            {
+                try
+                {
+                    baseWindowIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                }
+                catch
+                {
+                    baseWindowIcon = null;
+                }
+            }
+
+            iconGray = CreateStatusIcon(baseWindowIcon, Color.FromArgb(139, 148, 158));
+            iconAmber = CreateStatusIcon(baseWindowIcon, AccentAmber);
+            iconGreen = CreateStatusIcon(baseWindowIcon, AccentGreen);
         }
 
-        private static Bitmap CreateBrandBitmap(int size)
+        private Bitmap CreateBrandBitmap(int size)
         {
+            if (baseWindowIcon != null)
+            {
+                try
+                {
+                    using (Icon sizedIcon = new Icon(baseWindowIcon, new Size(Math.Max(32, size), Math.Max(32, size))))
+                    using (Bitmap raw = sizedIcon.ToBitmap())
+                    {
+                        Bitmap scaled = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+                        using (Graphics g = Graphics.FromImage(scaled))
+                        {
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            g.Clear(Color.Transparent);
+                            g.DrawImage(raw, new Rectangle(0, 0, size, size));
+                        }
+                        return scaled;
+                    }
+                }
+                catch
+                {
+                    // Fallback to vector icon below
+                }
+            }
+
             Bitmap bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
             using (Graphics g = Graphics.FromImage(bmp))
             {
@@ -1125,17 +1200,17 @@ namespace AntigravityBridgeGui
             return bmp;
         }
 
-        private static Icon CreateStatusIcon(Color dotColor)
+        private Icon CreateStatusIcon(Icon sourceIcon, Color dotColor)
         {
             using (Bitmap bmp = CreateBrandBitmap(32))
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (Brush dotBrush = new SolidBrush(dotColor))
-                using (Pen dotRing = new Pen(Color.FromArgb(13, 17, 23), 2f))
+                using (Pen dotRing = new Pen(Color.FromArgb(9, 12, 18), 2f))
                 {
-                    g.FillEllipse(dotBrush, 19, 19, 11, 11);
-                    g.DrawEllipse(dotRing, 19, 19, 11, 11);
+                    g.FillEllipse(dotBrush, 20, 20, 10, 10);
+                    g.DrawEllipse(dotRing, 20, 20, 10, 10);
                 }
 
                 IntPtr hIcon = bmp.GetHicon();
@@ -1192,20 +1267,53 @@ namespace AntigravityBridgeGui
         {
             Text = "Antigravity Bridge MCP";
             FormBorderStyle = FormBorderStyle.None;
-            Padding = new Padding(1);
+            Padding = new Padding(4);
             AutoScaleMode = AutoScaleMode.Dpi;
             AutoScaleDimensions = new SizeF(96f, 96f);
-            ClientSize = new Size(1240, 800);
-            MinimumSize = new Size(900, 620);
+            ClientSize = new Size(
+                Math.Max(680, settings.windowWidth > 0 ? settings.windowWidth : 1240),
+                Math.Max(500, settings.windowHeight > 0 ? settings.windowHeight : 800)
+            );
+            MinimumSize = new Size(680, 500);
             if (selfTestMode)
             {
                 StartPosition = FormStartPosition.Manual;
                 Location = new Point(-20000, -20000);
                 ShowInTaskbar = false;
             }
+            else if (settings.windowX > -10000 && settings.windowY > -10000)
+            {
+                Rectangle savedRect = new Rectangle(settings.windowX, settings.windowY, ClientSize.Width, ClientSize.Height);
+                bool onScreen = false;
+                foreach (Screen scr in Screen.AllScreens)
+                {
+                    if (scr.WorkingArea.IntersectsWith(savedRect))
+                    {
+                        onScreen = true;
+                        break;
+                    }
+                }
+                if (onScreen)
+                {
+                    StartPosition = FormStartPosition.Manual;
+                    Location = new Point(settings.windowX, settings.windowY);
+                }
+                else
+                {
+                    StartPosition = FormStartPosition.CenterScreen;
+                }
+                if (settings.windowMaximized)
+                {
+                    WindowState = FormWindowState.Maximized;
+                }
+            }
             else
             {
                 StartPosition = FormStartPosition.CenterScreen;
+                if (settings.windowMaximized)
+                {
+                    WindowState = FormWindowState.Maximized;
+                }
             }
             BackColor = BgRoot;
             ForeColor = TextPrimary;
@@ -1318,10 +1426,10 @@ namespace AntigravityBridgeGui
             AttachDragAndMaximize(lblCaptionTitle);
             AttachDragAndMaximize(lblVersionBadge);
 
-            Panel titleDivider = new Panel();
-            titleDivider.Dock = DockStyle.Top;
-            titleDivider.Height = 1;
-            titleDivider.BackColor = Color.FromArgb(32, 40, 52);
+            titleDividerPanel = new Panel();
+            titleDividerPanel.Dock = DockStyle.Top;
+            titleDividerPanel.Height = 1;
+            titleDividerPanel.BackColor = Color.FromArgb(32, 40, 52);
 
             // 1. Hero Status Strip (TableLayoutPanel: 100% left subtitle + AutoSize right pills)
             TableLayoutPanel header = new TableLayoutPanel();
@@ -1731,7 +1839,7 @@ namespace AntigravityBridgeGui
             contentHost.Controls.Add(workbenchPanel);
 
             Controls.Add(contentHost);
-            Controls.Add(titleDivider);
+            Controls.Add(titleDividerPanel);
             Controls.Add(titleBarPanel);
 
             UpdateTunnelModeButtons();
@@ -1739,10 +1847,18 @@ namespace AntigravityBridgeGui
             FormClosing += OnMainFormClosing;
         }
 
+        private void UpdateChromeVisibility(bool showWorkbench)
+        {
+            bool useIntegratedWebTopbar = showWorkbench && workbenchHost != null && workbenchHost.IsCoreReady;
+            if (titleBarPanel != null) titleBarPanel.Visible = !useIntegratedWebTopbar;
+            if (titleDividerPanel != null) titleDividerPanel.Visible = !useIntegratedWebTopbar;
+        }
+
         private void SwitchMainView(bool showWorkbench)
         {
             if (workbenchPanel != null) workbenchPanel.Visible = showWorkbench;
             if (bridgeControlPanel != null) bridgeControlPanel.Visible = !showWorkbench;
+            UpdateChromeVisibility(showWorkbench);
 
             if (btnTabWorkbench != null && btnTabBridge != null)
             {
@@ -1776,6 +1892,7 @@ namespace AntigravityBridgeGui
                     {
                         if (workbenchFallbackPanel != null) workbenchFallbackPanel.Visible = false;
                         if (workbenchHost != null) workbenchHost.BringToFront();
+                        UpdateChromeVisibility(workbenchPanel != null && workbenchPanel.Visible);
                         PostBridgeStatusToWebView();
                     });
                 };
@@ -1849,6 +1966,32 @@ namespace AntigravityBridgeGui
                             SetTunnelMode(modeObj.ToString());
                         }
                     }
+                    else if (action == "start_window_drag")
+                    {
+                        NativeMethods.ReleaseCapture();
+                        NativeMethods.SendMessage(
+                            Handle,
+                            NativeMethods.WM_NCLBUTTONDOWN,
+                            (IntPtr)NativeMethods.HTCAPTION,
+                            IntPtr.Zero
+                        );
+                    }
+                    else if (action == "toggle_maximize")
+                    {
+                        ToggleMaximize();
+                    }
+                    else if (action == "window_minimize")
+                    {
+                        WindowState = FormWindowState.Minimized;
+                    }
+                    else if (action == "window_close")
+                    {
+                        Close();
+                    }
+                    else if (action == "switch_to_bridge")
+                    {
+                        SwitchMainView(false);
+                    }
                 });
             }
             catch
@@ -1869,6 +2012,7 @@ namespace AntigravityBridgeGui
             payload["currentMcpUrl"] = currentMcpUrl ?? "";
             payload["passphrase"] = config != null ? (config.AdminPassphrase ?? "") : "";
             payload["bearerToken"] = config != null ? (config.BearerToken ?? "") : "";
+            payload["windowMaximized"] = (WindowState == FormWindowState.Maximized);
             workbenchHost.PostJson(json.Serialize(payload));
         }
 
@@ -2110,6 +2254,103 @@ namespace AntigravityBridgeGui
             geminiWatcherTimer.Tick += delegate { PollGeminiProcess(); };
             geminiWatcherTimer.Start();
             PollGeminiProcess();
+
+            tunnelKeepaliveTimer = new System.Windows.Forms.Timer();
+            tunnelKeepaliveTimer.Interval = 40000;
+            tunnelKeepaliveTimer.Tick += delegate { TriggerTunnelKeepalive(); };
+            tunnelKeepaliveTimer.Start();
+        }
+
+        private void TriggerTunnelKeepalive()
+        {
+            if (isExiting || selfTestMode || !bridgeRunning || bridgeStarting || bridgeRestarting) return;
+            string mcpUrl = currentMcpUrl;
+            if (string.IsNullOrEmpty(mcpUrl) || !mcpUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) return;
+            if (Interlocked.CompareExchange(ref tunnelKeepaliveInFlight, 1, 0) != 0) return;
+
+            string healthUrl = mcpUrl.EndsWith("/mcp", StringComparison.OrdinalIgnoreCase)
+                ? mcpUrl.Substring(0, mcpUrl.Length - 4) + "/health"
+                : mcpUrl.TrimEnd('/') + "/health";
+            string localHealthUrl = string.Format("http://{0}:{1}/health", config.Host, config.Port);
+            string mode = GetEffectiveTunnelMode();
+
+            Task.Run(async delegate
+            {
+                try
+                {
+                    using (HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Get, healthUrl))
+                    {
+                        req.Headers.TryAddWithoutValidation("X-Bridge-Keepalive", "1");
+                        using (HttpResponseMessage resp = await keepaliveHttpClient.SendAsync(req))
+                        {
+                            if (resp.IsSuccessStatusCode)
+                            {
+                                consecutivePublicHealthFailures = 0;
+                                return;
+                            }
+                        }
+                    }
+                    consecutivePublicHealthFailures++;
+                }
+                catch
+                {
+                    consecutivePublicHealthFailures++;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref tunnelKeepaliveInFlight, 0);
+                }
+
+                if (consecutivePublicHealthFailures >= 2 && mode == "tailscale" && !isExiting && bridgeRunning && !bridgeStarting)
+                {
+                    // Verify local Node server is alive before re-applying Tailscale Funnel
+                    bool localOk = false;
+                    try
+                    {
+                        using (HttpRequestMessage lreq = new HttpRequestMessage(HttpMethod.Get, localHealthUrl))
+                        {
+                            lreq.Headers.TryAddWithoutValidation("X-Bridge-Keepalive", "1");
+                            using (HttpResponseMessage lresp = await httpClient.SendAsync(lreq))
+                            {
+                                localOk = lresp.IsSuccessStatusCode;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        localOk = false;
+                    }
+
+                    if (localOk)
+                    {
+                        consecutivePublicHealthFailures = 0;
+                        string tsExe = LocateTailscaleExe();
+                        if (!string.IsNullOrEmpty(tsExe))
+                        {
+                            AppendLog("检测到公网 Funnel 探活连续超时，正在自动重绑 Tailscale Funnel 路由...");
+                            try
+                            {
+                                int code;
+                                RunCommandCapture(
+                                    tsExe,
+                                    string.Format("funnel --bg {0}", config.Port),
+                                    25000,
+                                    CancellationToken.None,
+                                    null,
+                                    out code
+                                );
+                                AppendLog(code == 0
+                                    ? "Tailscale Funnel 路由已自动恢复。"
+                                    : "Tailscale Funnel 自动恢复返回退出码 " + code);
+                            }
+                            catch (Exception ex)
+                            {
+                                AppendLog("Tailscale Funnel 自动恢复异常: " + ex.Message);
+                            }
+                        }
+                    }
+                }
+            });
         }
 
         private void PollGeminiProcess()
@@ -2184,8 +2425,31 @@ namespace AntigravityBridgeGui
             NativeMethods.SetForegroundWindow(Handle);
         }
 
+        private void SaveWindowGeometry()
+        {
+            if (selfTestMode || settings == null) return;
+            try
+            {
+                settings.windowMaximized = (WindowState == FormWindowState.Maximized);
+                Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                if (bounds.Width >= 680 && bounds.Height >= 500)
+                {
+                    settings.windowWidth = bounds.Width;
+                    settings.windowHeight = bounds.Height;
+                    settings.windowX = bounds.X;
+                    settings.windowY = bounds.Y;
+                }
+                SaveGuiSettings();
+            }
+            catch
+            {
+                // Ignore geometry save errors
+            }
+        }
+
         private void OnMainFormClosing(object sender, FormClosingEventArgs e)
         {
+            SaveWindowGeometry();
             if (!isExiting && e.CloseReason == CloseReason.UserClosing && settings.minimizeToTrayOnClose)
             {
                 e.Cancel = true;
@@ -2211,6 +2475,7 @@ namespace AntigravityBridgeGui
             if (isExiting) return;
             isExiting = true;
             if (geminiWatcherTimer != null) geminiWatcherTimer.Stop();
+            if (tunnelKeepaliveTimer != null) tunnelKeepaliveTimer.Stop();
             StopBridge(true);
             if (trayIcon != null)
             {
@@ -2926,7 +3191,7 @@ namespace AntigravityBridgeGui
                     btnRestart.Enabled = false;
                     trayToggleItem.Text = "停止 MCP";
                     trayRestartItem.Enabled = false;
-                    Icon = iconAmber;
+                    Icon = baseWindowIcon != null ? baseWindowIcon : iconAmber;
                     trayIcon.Icon = iconAmber;
                     trayIcon.Text = "Antigravity Bridge MCP (启动中)";
                 }
@@ -2946,7 +3211,7 @@ namespace AntigravityBridgeGui
                     btnRestart.Enabled = true;
                     trayToggleItem.Text = "停止 MCP";
                     trayRestartItem.Enabled = true;
-                    Icon = iconGreen;
+                    Icon = baseWindowIcon != null ? baseWindowIcon : iconGreen;
                     trayIcon.Icon = iconGreen;
                     trayIcon.Text = "Antigravity Bridge MCP (运行中)";
                 }
@@ -2959,7 +3224,7 @@ namespace AntigravityBridgeGui
                     btnRestart.Enabled = false;
                     trayToggleItem.Text = "启动 MCP";
                     trayRestartItem.Enabled = false;
-                    Icon = iconGray;
+                    Icon = baseWindowIcon != null ? baseWindowIcon : iconGray;
                     trayIcon.Icon = iconGray;
                     trayIcon.Text = "Antigravity Bridge MCP (已停止)";
                 }

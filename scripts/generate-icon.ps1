@@ -1,10 +1,58 @@
 param(
-    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "gui\app-icon.ico")
+    [string]$OutPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "gui\app-icon.ico"),
+    [string]$SourceImage = "",
+    [switch]$Square
 )
 
 $ErrorActionPreference = "Stop"
 
 Add-Type -AssemblyName System.Drawing
+
+if (-not $SourceImage) {
+    $guiDir = Join-Path (Split-Path -Parent $PSScriptRoot) "gui"
+    foreach ($candidate in @("app-icon-source.png", "app-icon-source.jpg", "app-icon-source.jpeg")) {
+        $p = Join-Path $guiDir $candidate
+        if (Test-Path $p) {
+            $SourceImage = $p
+            break
+        }
+    }
+}
+
+function New-BitmapFromSource([System.Drawing.Image]$srcImg, [int]$size, [bool]$keepSquare) {
+    $bmp = New-Object -TypeName System.Drawing.Bitmap -ArgumentList @([int]$size, [int]$size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    try {
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $g.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+        $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $g.CompositingQuality = [System.Drawing.Drawing2D.CompositingQuality]::HighQuality
+        $g.Clear([System.Drawing.Color]::Transparent)
+
+        [double]$pad = if ($keepSquare) { 0.0 } else { [Math]::Max(0.5, $size * 0.04) }
+        [double]$boxSize = $size - ($pad * 2.0)
+        $destRect = New-Object -TypeName System.Drawing.RectangleF -ArgumentList @([float]$pad, [float]$pad, [float]$boxSize, [float]$boxSize)
+
+        if (-not $keepSquare) {
+            [double]$radius = [Math]::Max(2.0, $boxSize * 0.22)
+            [float]$d = [float]($radius * 2.0)
+            $clipPath = New-Object System.Drawing.Drawing2D.GraphicsPath
+            $clipPath.AddArc([float]$destRect.X, [float]$destRect.Y, $d, $d, [float]180, [float]90)
+            $clipPath.AddArc([float]($destRect.Right - $d), [float]$destRect.Y, $d, $d, [float]270, [float]90)
+            $clipPath.AddArc([float]($destRect.Right - $d), [float]($destRect.Bottom - $d), $d, $d, [float]0, [float]90)
+            $clipPath.AddArc([float]$destRect.X, [float]($destRect.Bottom - $d), $d, $d, [float]90, [float]90)
+            $clipPath.CloseFigure()
+            $g.SetClip($clipPath)
+            $clipPath.Dispose()
+        }
+
+        $g.DrawImage($srcImg, $destRect)
+    }
+    finally {
+        $g.Dispose()
+    }
+    return $bmp
+}
 
 function New-RectF([double]$x, [double]$y, [double]$w, [double]$h) {
     return New-Object -TypeName System.Drawing.RectangleF -ArgumentList @([float]$x, [float]$y, [float]$w, [float]$h)
@@ -202,28 +250,44 @@ function Convert-BitmapToPngBytes([System.Drawing.Bitmap]$bmp) {
     return ,$out
 }
 
-$sizes = @(16, 32, 48, 64, 256)
+$sizes = @(16, 24, 32, 48, 64, 128, 256)
 $entries = New-Object System.Collections.ArrayList
 
-foreach ($sz in $sizes) {
-    $bmp = New-BridgeBitmap $sz
-    try {
-        if ($sz -ge 256) {
-            [byte[]]$payload = Convert-BitmapToPngBytes $bmp
-        }
-        else {
-            [byte[]]$payload = Convert-BitmapToDibBytes $bmp
-        }
-        if ($payload.Length -lt 64) {
-            throw "Unexpected small icon frame payload ($($payload.Length) bytes) for size $sz"
-        }
-        [void]$entries.Add(@{
-            Size = $sz
-            Data = $payload
-        })
+$loadedSource = $null
+if ($SourceImage) {
+    if (-not (Test-Path $SourceImage)) {
+        throw "Source image not found: $SourceImage"
     }
-    finally {
-        $bmp.Dispose()
+    $loadedSource = [System.Drawing.Image]::FromFile((Resolve-Path $SourceImage).Path)
+    Write-Host ("Building icon from source image: {0}" -f $SourceImage) -ForegroundColor Cyan
+}
+
+try {
+    foreach ($sz in $sizes) {
+        $bmp = if ($loadedSource) { New-BitmapFromSource $loadedSource $sz ([bool]$Square) } else { New-BridgeBitmap $sz }
+        try {
+            if ($sz -ge 256) {
+                [byte[]]$payload = Convert-BitmapToPngBytes $bmp
+            }
+            else {
+                [byte[]]$payload = Convert-BitmapToDibBytes $bmp
+            }
+            if ($payload.Length -lt 64) {
+                throw "Unexpected small icon frame payload ($($payload.Length) bytes) for size $sz"
+            }
+            [void]$entries.Add(@{
+                Size = $sz
+                Data = $payload
+            })
+        }
+        finally {
+            $bmp.Dispose()
+        }
+    }
+}
+finally {
+    if ($loadedSource) {
+        $loadedSource.Dispose()
     }
 }
 
