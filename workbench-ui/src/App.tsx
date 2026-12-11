@@ -435,9 +435,51 @@ export default function App() {
     [processes]
   );
 
+  // Scope events to the active workspace and current conversation turn (reset after
+  // >= 90s idle gap or when a new turn begins after a completed prior turn).
+  const turnScopedEvents = useMemo<WorkbenchToolEvent[]>(() => {
+    const wsLower = workspace.trim().toLowerCase();
+    const scoped = wsLower
+      ? events.filter((e) => {
+          if (e.workingDir) {
+            return e.workingDir.trim().toLowerCase() === wsLower;
+          }
+          if (e.filePath) {
+            const fpLower = e.filePath.trim().toLowerCase();
+            return fpLower === wsLower || fpLower.startsWith(`${wsLower}\\`) || fpLower.startsWith(`${wsLower}/`);
+          }
+          return true;
+        })
+      : events;
+
+    if (scoped.length === 0) return [];
+
+    const IDLE_NEW_TURN_MS = 90_000;
+    let turnStartIdx = 0;
+
+    for (let i = 1; i < scoped.length; i++) {
+      const prev = scoped[i - 1];
+      const curr = scoped[i];
+      const prevTime = Date.parse(prev.timestamp);
+      const currTime = Date.parse(curr.timestamp);
+      const gapMs = !Number.isNaN(prevTime) && !Number.isNaN(currTime) ? currTime - prevTime : 0;
+
+      const prevFinished = prev.status !== "running";
+      const isFreshTurnStart =
+        curr.tool === "report_thought" ||
+        (prevFinished && gapMs >= IDLE_NEW_TURN_MS);
+
+      if (isFreshTurnStart) {
+        turnStartIdx = i;
+      }
+    }
+
+    return scoped.slice(turnStartIdx);
+  }, [events, workspace]);
+
   const sessionFiles = useMemo<SessionFileChange[]>(() => {
     const map = new Map<string, SessionFileChange>();
-    for (const evt of events) {
+    for (const evt of turnScopedEvents) {
       if (!isEditTool(evt.tool) || evt.status !== "success" || !evt.filePath) continue;
       const key = evt.filePath.toLowerCase();
       const existing = map.get(key);
@@ -464,7 +506,7 @@ export default function App() {
       }
     }
     return Array.from(map.values()).reverse();
-  }, [events, workspace]);
+  }, [turnScopedEvents, workspace]);
 
   const totalStats = useMemo(() => {
     let added = 0;
@@ -472,13 +514,15 @@ export default function App() {
     let running = 0;
     for (const e of events) {
       if (e.status === "running") running++;
+    }
+    for (const e of turnScopedEvents) {
       if (isEditTool(e.tool) && e.status === "success" && e.diff) {
         added += e.diff.addedLines;
         removed += e.diff.removedLines;
       }
     }
     return { added, removed, running };
-  }, [events]);
+  }, [events, turnScopedEvents]);
 
   const timelineBlocks = useMemo(
     () => groupEventsIntoTimeline(events, streamFilter),

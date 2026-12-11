@@ -10,7 +10,7 @@ Add-Type -AssemblyName System.Drawing
 
 if (-not $SourceImage) {
     $guiDir = Join-Path (Split-Path -Parent $PSScriptRoot) "gui"
-    foreach ($candidate in @("app-icon-source.png", "app-icon-source.jpg", "app-icon-source.jpeg")) {
+    foreach ($candidate in @("new-ico.png", "app-icon-source.png", "app-icon-source.jpg", "app-icon-source.jpeg")) {
         $p = Join-Path $guiDir $candidate
         if (Test-Path $p) {
             $SourceImage = $p
