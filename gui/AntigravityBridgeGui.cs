@@ -712,6 +712,8 @@ namespace AntigravityBridgeGui
         public int windowX = -32000;
         public int windowY = -32000;
         public bool windowMaximized = false;
+        public bool alwaysOnTop = false;
+        public string accentHex = "#3b82f6";
     }
 
     public sealed class SecretsData
@@ -755,9 +757,9 @@ namespace AntigravityBridgeGui
         private static readonly Color AccentRedMutedBg = Color.FromArgb(46, 23, 28);
         private static readonly Color AccentRedMutedBorder = Color.FromArgb(145, 52, 58);
         private static readonly Color AccentRedMutedText = Color.FromArgb(255, 166, 166);
-        private static readonly Color AccentBlue = Color.FromArgb(31, 111, 235);
-        private static readonly Color AccentBlueBorder = Color.FromArgb(56, 139, 253);
-        private static readonly Color AccentCyanText = Color.FromArgb(121, 192, 255);
+        private static Color AccentBlue = Color.FromArgb(59, 130, 246);
+        private static Color AccentBlueBorder = Color.FromArgb(96, 165, 250);
+        private static Color AccentCyanText = Color.FromArgb(147, 197, 253);
         private static readonly Color AccentCyanMutedBg = Color.FromArgb(21, 39, 60);
         private static readonly Color AccentCyanMutedBorder = Color.FromArgb(47, 89, 138);
         private static readonly Color AccentAmber = Color.FromArgb(210, 153, 34);
@@ -846,6 +848,10 @@ namespace AntigravityBridgeGui
         private ToolStripMenuItem trayRestartItem;
         private ToolStripMenuItem trayCopyUrlItem;
         private ToolStripMenuItem trayCopyPassItem;
+        private ToolStripMenuItem trayPinItem;
+        private ToolStripMenuItem trayReadOnlyItem;
+        private RoundedButton btnLaunchBrowserFallback;
+        private bool hostReadOnlyState;
         private System.Windows.Forms.Timer geminiWatcherTimer;
         private System.Windows.Forms.Timer tunnelKeepaliveTimer;
         private readonly HttpClient keepaliveHttpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
@@ -869,9 +875,11 @@ namespace AntigravityBridgeGui
 
             LoadConfigAndSecrets();
             LoadGuiSettings();
+            ApplyAccentPalette(settings != null ? settings.accentHex : "#3b82f6", false);
             BuildIcons();
             InitializeUi();
             InitializeTray();
+            ApplyAlwaysOnTop(settings != null && settings.alwaysOnTop, false);
             RefreshEnvironmentUi();
 
             if (!selfTestMode)
@@ -1823,13 +1831,13 @@ namespace AntigravityBridgeGui
             btnSwitchBridge.Location = new Point(40, 82);
             btnSwitchBridge.Click += delegate { SwitchMainView(false); };
 
-            RoundedButton btnLaunchBrowser = CreateRoundedButton("浏览器打开工作台", AccentBlue, AccentBlueBorder, Color.White, 152, 36);
-            btnLaunchBrowser.Location = new Point(198, 82);
-            btnLaunchBrowser.Click += delegate { OpenWorkbenchExternal(); };
+            btnLaunchBrowserFallback = CreateRoundedButton("浏览器打开工作台", AccentBlue, AccentBlueBorder, Color.White, 152, 36);
+            btnLaunchBrowserFallback.Location = new Point(198, 82);
+            btnLaunchBrowserFallback.Click += delegate { OpenWorkbenchExternal(); };
 
             workbenchFallbackPanel.Controls.Add(lblWorkbenchStatus);
             workbenchFallbackPanel.Controls.Add(btnSwitchBridge);
-            workbenchFallbackPanel.Controls.Add(btnLaunchBrowser);
+            workbenchFallbackPanel.Controls.Add(btnLaunchBrowserFallback);
             workbenchPanel.Controls.Add(workbenchFallbackPanel);
 
             contentHost = new Panel();
@@ -1992,6 +2000,18 @@ namespace AntigravityBridgeGui
                     {
                         SwitchMainView(false);
                     }
+                    else if (action == "toggle_always_on_top")
+                    {
+                        ApplyAlwaysOnTop(!(settings != null && settings.alwaysOnTop), true);
+                    }
+                    else if (action == "set_accent_color")
+                    {
+                        object hexObj;
+                        if (msg.TryGetValue("hex", out hexObj) && hexObj != null)
+                        {
+                            ApplyAccentPalette(hexObj.ToString(), true);
+                        }
+                    }
                     else if (action == "notify_tray")
                     {
                         bool isBackground = !Visible || WindowState == FormWindowState.Minimized || Form.ActiveForm == null;
@@ -2042,7 +2062,119 @@ namespace AntigravityBridgeGui
             payload["passphrase"] = config != null ? (config.AdminPassphrase ?? "") : "";
             payload["bearerToken"] = config != null ? (config.BearerToken ?? "") : "";
             payload["windowMaximized"] = (WindowState == FormWindowState.Maximized);
+            payload["alwaysOnTop"] = (settings != null && settings.alwaysOnTop);
+            payload["accentHex"] = (settings != null && !string.IsNullOrEmpty(settings.accentHex)) ? settings.accentHex : "#3b82f6";
             workbenchHost.PostJson(json.Serialize(payload));
+        }
+
+        private void ApplyAlwaysOnTop(bool pinned, bool persist)
+        {
+            if (settings != null) settings.alwaysOnTop = pinned;
+            if (!selfTestMode)
+            {
+                TopMost = pinned;
+            }
+            if (trayPinItem != null)
+            {
+                trayPinItem.Checked = pinned;
+            }
+            if (persist)
+            {
+                SaveGuiSettings();
+                PostBridgeStatusToWebView();
+            }
+        }
+
+        private static Color BlendColor(Color a, Color b, double ratio)
+        {
+            int r = Math.Max(0, Math.Min(255, (int)Math.Round(a.R * (1.0 - ratio) + b.R * ratio)));
+            int g = Math.Max(0, Math.Min(255, (int)Math.Round(a.G * (1.0 - ratio) + b.G * ratio)));
+            int bl = Math.Max(0, Math.Min(255, (int)Math.Round(a.B * (1.0 - ratio) + b.B * ratio)));
+            return Color.FromArgb(r, g, bl);
+        }
+
+        private void ApplyAccentPalette(string hex, bool persist)
+        {
+            if (string.IsNullOrEmpty(hex)) return;
+            string clean = hex.Trim();
+            if (!clean.StartsWith("#")) clean = "#" + clean;
+            if (clean.Length != 7) return;
+            try
+            {
+                Color primary = ColorTranslator.FromHtml(clean);
+                AccentBlue = primary;
+                AccentBlueBorder = BlendColor(primary, Color.White, 0.24);
+                AccentCyanText = BlendColor(primary, Color.White, 0.42);
+                if (settings != null) settings.accentHex = clean.ToLowerInvariant();
+
+                if (btnOpenGemini != null)
+                {
+                    btnOpenGemini.SetActiveStyle(AccentBlue, AccentBlueBorder, Color.White);
+                }
+                if (btnLaunchBrowserFallback != null)
+                {
+                    btnLaunchBrowserFallback.SetActiveStyle(AccentBlue, AccentBlueBorder, Color.White);
+                }
+                if (workbenchPanel != null)
+                {
+                    SwitchMainView(workbenchPanel.Visible);
+                }
+                UpdateTunnelModeButtons();
+                if (persist)
+                {
+                    SaveGuiSettings();
+                }
+            }
+            catch
+            {
+                // Ignore invalid hex color
+            }
+        }
+
+        private void ToggleReadOnlyFromTray()
+        {
+            bool next = !hostReadOnlyState;
+            string url = string.Format("http://{0}:{1}/api/workbench/read-only", config.Host, config.Port);
+            Task.Run(async delegate
+            {
+                try
+                {
+                    string stateUrl = string.Format("http://{0}:{1}/api/workbench/state", config.Host, config.Port);
+                    string stateText = await httpClient.GetStringAsync(stateUrl).ConfigureAwait(false);
+                    Dictionary<string, object> stateObj = json.Deserialize<Dictionary<string, object>>(stateText);
+                    string csrf = "";
+                    object csrfObj;
+                    if (stateObj != null && stateObj.TryGetValue("csrfToken", out csrfObj) && csrfObj != null)
+                    {
+                        csrf = csrfObj.ToString();
+                    }
+                    HttpRequestMessage req = new HttpRequestMessage(HttpMethod.Post, url);
+                    req.Headers.Add("X-Workbench-Token", csrf);
+                    req.Content = new StringContent("{\"enabled\":" + (next ? "true" : "false") + "}", Encoding.UTF8, "application/json");
+                    HttpResponseMessage resp = await httpClient.SendAsync(req).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        InvokeUi(delegate
+                        {
+                            hostReadOnlyState = next;
+                            if (trayReadOnlyItem != null) trayReadOnlyItem.Checked = hostReadOnlyState;
+                            if (trayIcon != null)
+                            {
+                                trayIcon.ShowBalloonTip(
+                                    2000,
+                                    "Antigravity Bridge",
+                                    hostReadOnlyState ? "已开启只读安全锁定" : "已解除只读锁定",
+                                    ToolTipIcon.Info
+                                );
+                            }
+                        });
+                    }
+                }
+                catch
+                {
+                    // Ignore when MCP backend is stopped
+                }
+            });
         }
 
         private void NavigateWorkbenchToLocalUi()
@@ -2097,6 +2229,15 @@ namespace AntigravityBridgeGui
             trayCopyPassItem = new ToolStripMenuItem("复制授权口令");
             trayCopyPassItem.Click += delegate { CopyText(txtPassphrase.Text, "授权口令"); };
 
+            trayPinItem = new ToolStripMenuItem("窗口置顶");
+            trayPinItem.CheckOnClick = false;
+            trayPinItem.Checked = settings != null && settings.alwaysOnTop;
+            trayPinItem.Click += delegate { ApplyAlwaysOnTop(!(settings != null && settings.alwaysOnTop), true); };
+
+            trayReadOnlyItem = new ToolStripMenuItem("只读安全锁定");
+            trayReadOnlyItem.CheckOnClick = false;
+            trayReadOnlyItem.Click += delegate { ToggleReadOnlyFromTray(); };
+
             ToolStripMenuItem itemGemini = new ToolStripMenuItem("打开 Gemini");
             itemGemini.Click += OnOpenGeminiClick;
 
@@ -2115,6 +2256,9 @@ namespace AntigravityBridgeGui
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(trayCopyUrlItem);
             menu.Items.Add(trayCopyPassItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(trayPinItem);
+            menu.Items.Add(trayReadOnlyItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(itemExit);
 

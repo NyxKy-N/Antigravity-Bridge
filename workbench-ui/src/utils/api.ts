@@ -11,6 +11,8 @@ export interface HostBridgeState {
   tunnelToolReady?: boolean;
   tunnelToolLabel?: string;
   windowMaximized?: boolean;
+  alwaysOnTop?: boolean;
+  accentHex?: string;
 }
 
 interface WebView2Global {

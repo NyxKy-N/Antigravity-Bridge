@@ -46,6 +46,7 @@ interface ActivityItemProps {
   onInspectProcess: (procId: string) => void;
   onStopProcess: (procId: string) => void;
   onCopyDiff: (diffText: string) => void;
+  onCopyError?: (text: string) => void;
   onRevertFile?: (filePath: string) => void;
 }
 
@@ -59,6 +60,7 @@ export function ActivityItem({
   onInspectProcess,
   onStopProcess,
   onCopyDiff,
+  onCopyError,
   onRevertFile
 }: ActivityItemProps) {
   const isThoughtOnly = event.tool === "report_thought";
@@ -75,6 +77,7 @@ export function ActivityItem({
   );
   const [thoughtOpen, setThoughtOpen] = useState<boolean>(true);
   const [copied, setCopied] = useState(false);
+  const [copiedErr, setCopiedErr] = useState(false);
 
   useEffect(() => {
     if (!expandSignal || expandSignal.seq === 0) return;
@@ -397,6 +400,25 @@ export function ActivityItem({
           ? event.argsPreview.prompt
           : event.summary;
     const outputText = event.outputStream || event.resultPreview || "";
+    const isCmdFailed =
+      event.status === "error" ||
+      (event.exitCode !== undefined && event.exitCode !== null && event.exitCode !== 0);
+
+    const handleCopyCmdError = (e: React.MouseEvent) => {
+      e.stopPropagation();
+      const payload = [
+        `Tool: ${event.tool}`,
+        `Command: ${cmdText}`,
+        event.exitCode !== undefined && event.exitCode !== null ? `Exit Code: ${event.exitCode}` : "",
+        event.error ? `Error:\n${event.error}` : "",
+        outputText ? `Output:\n${outputText}` : ""
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      onCopyError?.(payload);
+      setCopiedErr(true);
+      window.setTimeout(() => setCopiedErr(false), 1600);
+    };
 
     return (
       <div className={`ag-step-wrap ${event.status === "running" ? "is-running" : ""}`}>
@@ -462,6 +484,16 @@ export function ActivityItem({
               </div>
             )}
 
+            {isCmdFailed && onCopyError && (
+              <button
+                type="button"
+                className="ag-icon-btn danger-hover"
+                title="复制报错与命令输出"
+                onClick={handleCopyCmdError}
+              >
+                {copiedErr ? <Check size={13} className="icon-ok" /> : <Copy size={13} />}
+              </button>
+            )}
             {event.exitCode !== undefined && event.exitCode !== null && (
               <span className={`ag-exit-badge ${event.exitCode === 0 ? "ok" : "err"}`}>
                 exit {event.exitCode}
@@ -504,6 +536,22 @@ export function ActivityItem({
       </span>
       <span className="ag-mini-tool">{event.tool}</span>
       <span className="ag-mini-summary">{event.summary}</span>
+      {event.status === "error" && onCopyError && (
+        <button
+          type="button"
+          className="ag-icon-btn danger-hover"
+          title="复制报错详情"
+          onClick={() => {
+            onCopyError(
+              `Tool: ${event.tool}\nSummary: ${event.summary}\nError: ${event.error || event.resultPreview || "Unknown error"}`
+            );
+            setCopiedErr(true);
+            window.setTimeout(() => setCopiedErr(false), 1600);
+          }}
+        >
+          {copiedErr ? <Check size={12} className="icon-ok" /> : <Copy size={12} />}
+        </button>
+      )}
       <span className="ag-meta-duration">{formatDuration(event.durationMs)}</span>
     </div>
   );
@@ -529,15 +577,20 @@ export function ExploreGroup({ events, workspace }: ExploreGroupProps) {
       if (e.tool === "fs_search") return `搜索 ${e.summary}`;
       if (e.tool === "fs_find_files") return `查找文件 ${e.summary}`;
       if (e.tool === "git_inspect") return `检查 Git 状态`;
+      if (e.tool === "proc_read_logs") return `查看进程日志 ${e.summary}`;
+      if (e.tool === "adb_logcat") return `查看 Android 日志`;
+      if (e.tool === "adb_devices") return `检查 ADB 设备`;
       return `${e.tool} ${e.summary}`;
     }
     const readCount = events.filter((e) => e.tool === "fs_read_file").length;
     const searchCount = events.filter((e) => e.tool === "fs_search" || e.tool === "fs_find_files").length;
     const listCount = events.filter((e) => e.tool === "fs_list_dir").length;
+    const logCount = events.filter((e) => e.tool === "proc_read_logs" || e.tool === "adb_logcat").length;
     const parts: string[] = [];
     if (readCount > 0) parts.push(`读取 ${readCount} 个文件`);
     if (searchCount > 0) parts.push(`搜索 ${searchCount} 次`);
     if (listCount > 0) parts.push(`浏览 ${listCount} 个目录`);
+    if (logCount > 0) parts.push(`查看 ${logCount} 次日志`);
     if (parts.length === 0) parts.push(`执行 ${events.length} 项只读检查`);
     return `已探索上下文 · ${parts.join("，")}`;
   })();

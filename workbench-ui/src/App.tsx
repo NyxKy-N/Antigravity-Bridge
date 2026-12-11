@@ -12,6 +12,8 @@ import {
   Minimize2,
   Minus,
   Palette,
+  Pin,
+  PinOff,
   Radio,
   RefreshCw,
   RotateCcw,
@@ -22,7 +24,8 @@ import {
   Square,
   Trash2,
   Unlock,
-  X
+  X,
+  FileDown
 } from "lucide-react";
 import { ActivityItem, ExploreGroup, type ExpandSignal } from "./components/ActivityCard";
 import { BridgeOAuthPanel } from "./components/BridgeOAuthPanel";
@@ -203,7 +206,7 @@ function groupEventsIntoTimeline(
     };
 
     for (const evt of filtered) {
-      if (isReadExploreTool(evt.tool) && evt.status !== "error" && !evt.thought) {
+      if (isReadExploreTool(evt.tool) && evt.status !== "error") {
         exploreBuf.push(evt);
       } else {
         flushExplore();
@@ -266,7 +269,10 @@ export default function App() {
 
   useEffect(() => {
     applyAccentTheme(accentHex);
-  }, [accentHex]);
+    if (embedded) {
+      postHostMessage("set_accent_color", { hex: accentHex });
+    }
+  }, [accentHex, embedded]);
 
   useEffect(() => {
     if (!themeMenuOpen) return;
@@ -763,6 +769,63 @@ export default function App() {
     }
   };
 
+  const handleCopyError = async (errText: string) => {
+    try {
+      await navigator.clipboard.writeText(errText);
+      notify("已复制报错详情到剪贴板");
+    } catch {
+      notify("复制失败", "err");
+    }
+  };
+
+  const handleExportTurnSummary = async () => {
+    const targetEvents = turnScopedEvents.length > 0 ? turnScopedEvents : workspaceEvents;
+    if (targetEvents.length === 0) {
+      notify("当前没有可导出的活动记录", "err");
+      return;
+    }
+
+    const lines: string[] = [];
+    lines.push(`## Antigravity 工作摘要 · ${baseName(workspace || "当前工作区")}`);
+    lines.push(`- 导出时间：${new Date().toLocaleString()}`);
+    lines.push(`- 变更统计：\`+${totalStats.added} / -${totalStats.removed}\`（共 ${sessionFiles.length} 个文件，${targetEvents.length} 步操作）`);
+
+    if (sessionFiles.length > 0) {
+      lines.push("", "### 修改文件");
+      for (const f of sessionFiles) {
+        const tag = f.isNewFile ? " *(NEW)*" : "";
+        lines.push(`- \`${f.relPath}\`${tag} (\`+${f.addedLines} / -${f.removedLines}\`)`);
+      }
+    }
+
+    const cmds = targetEvents.filter((e) => isCommandTool(e.tool));
+    if (cmds.length > 0) {
+      lines.push("", "### 关键命令");
+      for (const c of cmds) {
+        const cmdStr = typeof c.argsPreview?.command === "string" ? c.argsPreview.command : c.summary;
+        const statusStr = c.status === "error" || (c.exitCode !== undefined && c.exitCode !== null && c.exitCode !== 0)
+          ? `❌ exit ${c.exitCode ?? "err"}`
+          : "✅";
+        lines.push(`- ${statusStr} \`${cmdStr.replace(/\r?\n/g, " ").slice(0, 140)}\``);
+      }
+    }
+
+    const errors = targetEvents.filter((e) => e.status === "error");
+    if (errors.length > 0) {
+      lines.push("", "### 报错记录");
+      for (const er of errors) {
+        lines.push(`- **${er.tool}**: ${(er.error || er.summary || "执行失败").replace(/\r?\n/g, " ").slice(0, 200)}`);
+      }
+    }
+
+    try {
+      await navigator.clipboard.writeText(lines.join("\n"));
+      notify("已复制本轮 Markdown 工作摘要到剪贴板");
+    } catch {
+      notify("复制摘要失败", "err");
+    }
+  };
+
   const sortedProcesses = useMemo(() => {
     return [...processes].sort((a, b) => {
       if (a.status === "running" && b.status !== "running") return -1;
@@ -1027,6 +1090,14 @@ export default function App() {
             <div className="ag-win-controls">
               <button
                 type="button"
+                className={`ag-win-tool-btn ${hostState.alwaysOnTop ? "active" : ""}`}
+                title={hostState.alwaysOnTop ? "取消窗口置顶" : "窗口置顶（小窗常驻最前）"}
+                onClick={() => postHostMessage("toggle_always_on_top")}
+              >
+                {hostState.alwaysOnTop ? <PinOff size={13} /> : <Pin size={13} />}
+              </button>
+              <button
+                type="button"
                 className="ag-win-tool-btn"
                 title="切换到原生桥接控制台"
                 onClick={() => postHostMessage("switch_to_bridge")}
@@ -1160,6 +1231,14 @@ export default function App() {
                     <button
                       type="button"
                       className="btn-ghost"
+                      title="复制本轮 Markdown 工作摘要"
+                      onClick={() => void handleExportTurnSummary()}
+                    >
+                      <FileDown size={13} /> 摘要
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
                       onClick={() => void handleClearEvents()}
                     >
                       <Trash2 size={13} /> 清空
@@ -1223,6 +1302,7 @@ export default function App() {
                       onInspectProcess={(id) => void handleInspectProcess(id)}
                       onStopProcess={(id) => void handleStopProcess(id)}
                       onCopyDiff={(txt) => void handleCopyDiff(txt)}
+                      onCopyError={(txt) => void handleCopyError(txt)}
                       onRevertFile={gitState.isGitRepo ? handleRevertFile : undefined}
                     />
                   )
