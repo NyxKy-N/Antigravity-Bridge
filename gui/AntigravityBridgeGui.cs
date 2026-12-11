@@ -1331,7 +1331,7 @@ namespace AntigravityBridgeGui
             // 0. Custom Windows 11 Dark Titlebar (Dock Top)
             titleBarPanel = new Panel();
             titleBarPanel.Dock = DockStyle.Top;
-            titleBarPanel.Height = 38;
+            titleBarPanel.Height = 42;
             titleBarPanel.BackColor = BgTitlebar;
 
             TableLayoutPanel captionBox = new TableLayoutPanel();
@@ -1407,7 +1407,7 @@ namespace AntigravityBridgeGui
             btnTabBridge.Margin = new Padding(0, 0, 6, 0);
             btnTabBridge.Click += delegate { SwitchMainView(false); };
 
-            btnReloadWorkbench = CreateRoundedButton("刷新", NeutralButton, NeutralBorder, TextMuted, 46, 25);
+            btnReloadWorkbench = CreateRoundedButton("重载", NeutralButton, NeutralBorder, TextMuted, 54, 26);
             btnReloadWorkbench.Font = new Font("Microsoft YaHei UI", 8.25f, FontStyle.Regular);
             btnReloadWorkbench.Margin = new Padding(0);
             btnReloadWorkbench.Click += delegate
@@ -1491,7 +1491,8 @@ namespace AntigravityBridgeGui
             // 2. Main scrollable-safe Dock container
             Panel body = new Panel();
             body.Dock = DockStyle.Fill;
-            body.Padding = new Padding(16, 12, 16, 14);
+            body.AutoScroll = true;
+            body.Padding = new Padding(14, 10, 14, 12);
             body.BackColor = BgRoot;
 
             // 2A. Primary Action Bar (Left FlowLayout + Right Exit Button)
@@ -1591,6 +1592,8 @@ namespace AntigravityBridgeGui
             // Row 1: MCP URL
             connTable.Controls.Add(CreateFieldLabel("MCP 地址"), 0, 1);
             Panel urlBox = CreatePaddedInput(false, out txtMcpUrl);
+            txtMcpUrl.ReadOnly = true;
+            txtMcpUrl.Click += delegate { if (!string.IsNullOrEmpty(txtMcpUrl.Text)) txtMcpUrl.SelectAll(); };
             btnCopyUrl = CreateRoundedButton("复制", NeutralButton, NeutralBorder, TextPrimary, 74, 30);
             btnCopyUrl.Margin = new Padding(8, 3, 0, 3);
             btnCopyUrl.Click += delegate { CopyTextWithFeedback(txtMcpUrl.Text, "MCP 地址", btnCopyUrl); };
@@ -1601,6 +1604,7 @@ namespace AntigravityBridgeGui
             // Row 2: Admin Passphrase
             connTable.Controls.Add(CreateFieldLabel("授权口令"), 0, 2);
             Panel passBox = CreatePaddedInput(true, out txtPassphrase);
+            txtPassphrase.ReadOnly = true;
             btnTogglePass = CreateRoundedButton("显示", NeutralButton, NeutralBorder, TextPrimary, 68, 30);
             btnTogglePass.Margin = new Padding(8, 3, 0, 3);
             btnTogglePass.Click += delegate
@@ -1618,6 +1622,7 @@ namespace AntigravityBridgeGui
             // Row 3: Bearer Token
             connTable.Controls.Add(CreateFieldLabel("Bearer 令牌"), 0, 3);
             Panel bearerBox = CreatePaddedInput(true, out txtBearer);
+            txtBearer.ReadOnly = true;
             btnToggleBearer = CreateRoundedButton("显示", NeutralButton, NeutralBorder, TextPrimary, 68, 30);
             btnToggleBearer.Margin = new Padding(8, 3, 0, 3);
             btnToggleBearer.Click += delegate
@@ -1786,7 +1791,8 @@ namespace AntigravityBridgeGui
             txtLog.WordWrap = true;
             txtLog.ScrollBars = ScrollBars.Vertical;
             txtLog.BackColor = BgInput;
-            txtLog.ForeColor = Color.FromArgb(201, 209, 217);
+            txtLog.ForeColor = TextPrimary;
+            txtLog.Font = new Font("Consolas", 9f);
             txtLog.BorderStyle = BorderStyle.None;
             txtLog.Font = new Font("Consolas", 9.25f);
 
