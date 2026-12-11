@@ -584,7 +584,7 @@ describe("Antigravity Visual Companion Workbench", () => {
       total: number;
       tools: Array<{ name: string; category: string; readOnly: boolean; calls: number }>;
     };
-    expect(toolsJson.total).toBe(55);
+    expect(toolsJson.total).toBe(63);
     expect(toolsJson.tools.some((t) => t.name === "plan_set" && t.calls >= 1)).toBe(true);
   });
 });

@@ -5,12 +5,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CheckpointManager } from "../src/local/checkpoint-manager.js";
+import { archiveManage, computeFileHash } from "../src/local/archive-tools.js";
 import { extractCodeOutline, findCodeReferences } from "../src/local/code-nav-tools.js";
 import { parseDiagnosticsOutput } from "../src/local/diagnostics-tools.js";
 import { gitBranchManage, gitLogHistory, gitStashManage } from "../src/local/git-workflow-tools.js";
 import { performHttpRequest } from "../src/local/http-tools.js";
 import { listListeningPorts } from "../src/local/network-tools.js";
 import { BackgroundProcessManager } from "../src/local/process-manager.js";
+import { htmlToCleanMarkdown } from "../src/local/web-tools.js";
 import { LocalWorkspaceTools } from "../src/local/workspace-tools.js";
 
 const tempDirs: string[] = [];
@@ -215,5 +217,39 @@ describe("Extended local tools", () => {
 
     await gitStashManage({ workingDir: root, action: "pop" }, []);
     expect(fs.existsSync(path.join(root, "wip.txt"))).toBe(true);
+  });
+
+  it("converts HTML to clean Markdown, packs/lists/extracts ZIP archives, and hashes files", async () => {
+    const html = `
+      <html><head><title>Doc Page</title><script>alert(1)</script></head>
+      <body><nav>menu</nav><main><h1>Hello</h1><p>Use <code>pnpm test</code> now.</p></main></body></html>
+    `;
+    const mdRes = htmlToCleanMarkdown(html);
+    expect(mdRes.title).toBe("Doc Page");
+    expect(mdRes.markdown).toContain("# Hello");
+    expect(mdRes.markdown).toContain("`pnpm test`");
+    expect(mdRes.markdown).not.toContain("alert(1)");
+
+    const root = makeTempDir("ag-ext-arc-");
+    const srcFolder = path.join(root, "pkg");
+    fs.mkdirSync(srcFolder, { recursive: true });
+    const filePath = path.join(srcFolder, "module.prop");
+    fs.writeFileSync(filePath, "id=demo\nversion=1.0\n", "utf8");
+
+    const hashRes = await computeFileHash({ path: filePath, algorithms: ["sha256", "md5"] }, []);
+    expect(hashRes.hashes.sha256).toHaveLength(64);
+    expect(hashRes.hashes.md5).toHaveLength(32);
+
+    const zipPath = path.join(root, "release.zip");
+    const packed = await archiveManage({ action: "pack", archivePath: zipPath, targetPath: srcFolder }, []);
+    expect(packed.sizeBytes).toBeGreaterThan(0);
+
+    const listed = await archiveManage({ action: "list", archivePath: zipPath }, []);
+    expect(listed.entryCount).toBe(1);
+    expect(listed.entries?.[0]).toContain("module.prop");
+
+    const outDir = path.join(root, "unpacked");
+    await archiveManage({ action: "extract", archivePath: zipPath, targetPath: outDir }, []);
+    expect(fs.readFileSync(path.join(outDir, "module.prop"), "utf8")).toBe("id=demo\nversion=1.0\n");
   });
 });

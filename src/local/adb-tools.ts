@@ -376,3 +376,90 @@ export async function adbUiDump(options: {
     xml: truncated ? `${fullXml.slice(0, maxChars)}\n<!-- truncated -->` : fullXml
   };
 }
+
+export async function adbDumpsys(options: {
+  service: "meminfo" | "gfxinfo" | "power" | "batterystats" | "activity" | "window";
+  packageName?: string;
+  serial?: string;
+  maxChars?: number;
+}): Promise<{
+  serial?: string;
+  service: string;
+  packageName?: string;
+  truncated: boolean;
+  output: string;
+}> {
+  const maxChars = Math.max(1000, Math.min(60_000, Math.floor(options.maxChars ?? 24_000)));
+  const args = ["shell", "dumpsys", options.service];
+  if (options.packageName?.trim()) {
+    args.push(options.packageName.trim());
+  }
+  const res = await runAdbText(withSerial(options.serial, args), 25_000);
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `adb dumpsys ${options.service} failed (exit ${res.code})`);
+  }
+  const raw = res.stdout.trim();
+  const truncated = raw.length > maxChars;
+  return {
+    serial: options.serial,
+    service: options.service,
+    packageName: options.packageName?.trim() || undefined,
+    truncated,
+    output: truncated ? `${raw.slice(0, maxChars)}\n... [truncated]` : raw
+  };
+}
+
+export async function adbTapSwipe(options: {
+  action: "tap" | "swipe" | "text" | "keyevent";
+  x?: number;
+  y?: number;
+  x2?: number;
+  y2?: number;
+  durationMs?: number;
+  text?: string;
+  keycode?: string;
+  serial?: string;
+}): Promise<{
+  serial?: string;
+  action: string;
+  detail: string;
+}> {
+  let args: string[];
+  let detail: string;
+
+  if (options.action === "tap") {
+    const x = Math.floor(options.x ?? 0);
+    const y = Math.floor(options.y ?? 0);
+    args = ["shell", "input", "tap", String(x), String(y)];
+    detail = `Tapped (${x}, ${y})`;
+  } else if (options.action === "swipe") {
+    const x1 = Math.floor(options.x ?? 0);
+    const y1 = Math.floor(options.y ?? 0);
+    const x2 = Math.floor(options.x2 ?? x1);
+    const y2 = Math.floor(options.y2 ?? y1);
+    const dur = Math.max(50, Math.min(5000, Math.floor(options.durationMs ?? 300)));
+    args = ["shell", "input", "swipe", String(x1), String(y1), String(x2), String(y2), String(dur)];
+    detail = `Swiped (${x1},${y1}) -> (${x2},${y2}) in ${dur}ms`;
+  } else if (options.action === "text") {
+    const raw = options.text ?? "";
+    if (!raw) throw new Error("text is required for action='text'.");
+    const escaped = raw.replace(/ /g, "%s").replace(/['"\\&|;<>()$`]/g, "");
+    args = ["shell", "input", "text", escaped];
+    detail = `Input text (${raw.length} chars)`;
+  } else {
+    const code = options.keycode?.trim();
+    if (!code) throw new Error("keycode is required for action='keyevent' (e.g. KEYCODE_BACK or 4).");
+    args = ["shell", "input", "keyevent", code];
+    detail = `Sent keyevent ${code}`;
+  }
+
+  const res = await runAdbText(withSerial(options.serial, args), 15_000);
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || `adb input ${options.action} failed (exit ${res.code})`);
+  }
+  return {
+    serial: options.serial,
+    action: options.action,
+    detail
+  };
+}

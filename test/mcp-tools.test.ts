@@ -137,13 +137,16 @@ describe("MCP 8-tool suite integration", () => {
     const names = toolsList.tools.map((t) => t.name).sort();
     expect(names).toEqual([
       "adb_devices",
+      "adb_dumpsys",
       "adb_install",
       "adb_logcat",
       "adb_push_pull",
       "adb_screencap",
       "adb_shell",
+      "adb_tap_swipe",
       "adb_ui_dump",
       "apk_inspect",
+      "archive_extract",
       "browser_interact",
       "browser_screenshot",
       "cancel_task",
@@ -152,10 +155,13 @@ describe("MCP 8-tool suite integration", () => {
       "clipboard_read",
       "clipboard_write",
       "code_find_references",
+      "code_format",
       "code_outline",
       "db_query",
+      "desktop_input",
       "desktop_list_windows",
       "desktop_screenshot",
+      "file_hash",
       "fs_delete_file",
       "fs_edit_file",
       "fs_find_files",
@@ -180,6 +186,7 @@ describe("MCP 8-tool suite integration", () => {
       "memory_write",
       "net_list_ports",
       "open_in_antigravity_ide",
+      "pkg_audit_outdated",
       "plan_set",
       "plan_update_step",
       "proc_read_logs",
@@ -190,7 +197,8 @@ describe("MCP 8-tool suite integration", () => {
       "run_coding_task",
       "run_shell_command",
       "sys_hardware_info",
-      "sys_kill_port"
+      "sys_kill_port",
+      "web_fetch_markdown"
     ]);
 
     const byName = new Map(toolsList.tools.map((t) => [t.name, t]));

@@ -6,13 +6,16 @@ import type { GitInspector } from "../ide/git-inspector.js";
 import type { AntigravityIdeLauncher } from "../ide/ide-launcher.js";
 import {
   adbCaptureScreen,
+  adbDumpsys,
   adbInstallApk,
   adbListDevices,
   adbPushPull,
   adbReadLogcat,
   adbShell,
+  adbTapSwipe,
   adbUiDump
 } from "../local/adb-tools.js";
+import { archiveManage, computeFileHash } from "../local/archive-tools.js";
 import { captureBrowserScreenshot, runBrowserInteraction } from "../local/browser-tools.js";
 import { CheckpointManager } from "../local/checkpoint-manager.js";
 import {
@@ -21,7 +24,8 @@ import {
 } from "../local/clipboard-tools.js";
 import { extractCodeOutline, findCodeReferences } from "../local/code-nav-tools.js";
 import { querySqliteDatabase } from "../local/db-tools.js";
-import { captureDesktopScreenshot, listDesktopWindows } from "../local/desktop-tools.js";
+import { captureDesktopScreenshot, listDesktopWindows, sendDesktopInput } from "../local/desktop-tools.js";
+import { runCodeFormat, runPkgAuditOutdated } from "../local/dev-quality-tools.js";
 import { runProjectDiagnostics } from "../local/diagnostics-tools.js";
 import { gitBranchManage, gitLogHistory, gitStashManage } from "../local/git-workflow-tools.js";
 import { performHttpRequest } from "../local/http-tools.js";
@@ -29,6 +33,7 @@ import { ProjectMemoryStore } from "../local/memory-store.js";
 import { killProcessByPort, listListeningPorts } from "../local/network-tools.js";
 import { BackgroundProcessManager } from "../local/process-manager.js";
 import { getSystemHardwareInfo, inspectApkFile } from "../local/system-inspect-tools.js";
+import { fetchWebAsMarkdown } from "../local/web-tools.js";
 import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
 import type { AuditLogger } from "../security/audit-log.js";
 import type { AppConfig, AuthContext, TaskRecord } from "../types.js";
@@ -2373,6 +2378,285 @@ export function createAntigravityMcpServer(
     }
   );
 
+  // 56. web_fetch_markdown
+  server.registerTool(
+    "web_fetch_markdown",
+    {
+      title: "Fetch Web Page as Clean Markdown",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Fetches an HTTP/HTTPS web page from the local machine (inheriting local proxy/network), strips scripts/navigation noise, and converts the main article into clean Markdown.",
+      inputSchema: {
+        url: z.string().min(1).describe("Target HTTP/HTTPS URL to fetch."),
+        headers: z.record(z.string()).optional().describe("Optional HTTP headers."),
+        timeout_ms: z.number().int().min(1000).max(60000).optional().default(20000),
+        max_chars: z.number().int().min(500).max(120000).optional().default(32000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "web_fetch_markdown",
+        undefined,
+        () =>
+          fetchWebAsMarkdown({
+            url: args.url,
+            headers: args.headers,
+            timeoutMs: args.timeout_ms,
+            maxChars: args.max_chars
+          }),
+        (r) => `Fetched '${r.title || r.finalUrl}' (${r.status}, ${r.length} chars${r.truncated ? ", truncated" : ""}).`,
+        (r) => ({ status: r.status, length: r.length, truncated: r.truncated })
+      )
+  );
+
+  // 57. archive_extract
+  server.registerTool(
+    "archive_extract",
+    {
+      title: "Pack, Extract, or List Archives (ZIP / TAR)",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Packs a file/directory into .zip or .tar.gz, extracts an archive to a destination folder, or lists entries inside an archive (ideal for Magisk/KernelSU module zips and release packages).",
+      inputSchema: {
+        action: z.enum(["extract", "pack", "list"]).describe("Archive operation: 'extract', 'pack', or 'list'."),
+        archive_path: z.string().min(1).describe("Absolute path to the .zip or .tar.gz archive file."),
+        target_path: z
+          .string()
+          .optional()
+          .describe("Destination directory for 'extract', or source file/directory to compress for 'pack'."),
+        overwrite: z.boolean().optional().default(true),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "archive_extract",
+        undefined,
+        () =>
+          archiveManage(
+            {
+              action: args.action,
+              archivePath: args.archive_path,
+              targetPath: args.target_path,
+              overwrite: args.overwrite
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => r.output,
+        (r) => ({ action: r.action, entryCount: r.entryCount, sizeBytes: r.sizeBytes })
+      )
+  );
+
+  // 58. file_hash
+  server.registerTool(
+    "file_hash",
+    {
+      title: "Compute File Cryptographic Hashes",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Computes SHA-256, MD5, SHA-1, or SHA-512 checksums for a local file (useful for verifying APK, zip releases, or binary integrity).",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the file."),
+        algorithms: z
+          .array(z.enum(["sha256", "sha1", "md5", "sha512"]))
+          .optional()
+          .default(["sha256", "md5"]),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "file_hash",
+        undefined,
+        () => computeFileHash({ path: args.path, algorithms: args.algorithms }, deps.config.allowedRoots),
+        (r) => `Computed ${Object.keys(r.hashes).join("/")} hash for ${r.path} (${r.sizeBytes} bytes).`,
+        (r) => ({ sizeBytes: r.sizeBytes, algorithms: Object.keys(r.hashes) })
+      )
+  );
+
+  // 59. pkg_audit_outdated
+  server.registerTool(
+    "pkg_audit_outdated",
+    {
+      title: "Package Outdated & Security Audit",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Auto-detects package manager (pnpm, npm, or pip) in a workspace and reports outdated dependencies and security audit advisories.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        mode: z.enum(["both", "outdated", "audit"]).optional().default("both"),
+        manager: z.enum(["auto", "pnpm", "npm", "pip"]).optional().default("auto"),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "pkg_audit_outdated",
+        args.working_dir,
+        () =>
+          runPkgAuditOutdated(
+            {
+              workingDir: args.working_dir,
+              mode: args.mode,
+              manager: args.manager
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Completed ${r.manager} dependency check (mode=${r.mode}) in ${r.workingDir}.`,
+        (r) => ({ manager: r.manager, mode: r.mode })
+      )
+  );
+
+  // 60. code_format
+  server.registerTool(
+    "code_format",
+    {
+      title: "Format Source Code",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Formats or checks source files using the workspace formatter (auto-detects prettier, eslint --fix, ruff, or black).",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        paths: z.array(z.string()).optional().describe("Optional relative file or folder paths to format (defaults to '.')."),
+        check_only: z.boolean().optional().default(false).describe("Only check formatting without modifying files."),
+        formatter: z.enum(["auto", "prettier", "eslint", "ruff", "black"]).optional().default("auto"),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "code_format",
+        args.working_dir,
+        () =>
+          runCodeFormat(
+            {
+              workingDir: args.working_dir,
+              paths: args.paths,
+              checkOnly: args.check_only,
+              formatter: args.formatter
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `${r.formatter} finished with exit ${r.exitCode ?? "null"} (${r.durationMs}ms).`,
+        (r) => ({ formatter: r.formatter, exitCode: r.exitCode })
+      )
+  );
+
+  // 61. desktop_input
+  server.registerTool(
+    "desktop_input",
+    {
+      title: "Control Windows Desktop Window & Input",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Focuses or resizes a visible Windows desktop window, clicks at coordinates (relative to the matched window or screen), or sends keyboard shortcuts/text via SendKeys.",
+      inputSchema: {
+        action: z.enum(["focus", "resize", "click", "keys"]).describe("Desktop action to perform."),
+        window_filter: z.string().optional().describe("Title or process name substring of the target window."),
+        x: z.number().int().optional().describe("X coordinate (relative to matched window if window_filter is set)."),
+        y: z.number().int().optional().describe("Y coordinate (relative to matched window if window_filter is set)."),
+        width: z.number().int().optional().describe("Target window width for action='resize'."),
+        height: z.number().int().optional().describe("Target window height for action='resize'."),
+        keys: z.string().optional().describe("SendKeys string for action='keys' (e.g. '^1' for Ctrl+1, '{ENTER}')."),
+        double_click: z.boolean().optional().default(false),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "desktop_input",
+        undefined,
+        () =>
+          sendDesktopInput({
+            action: args.action,
+            windowFilter: args.window_filter,
+            x: args.x,
+            y: args.y,
+            width: args.width,
+            height: args.height,
+            keys: args.keys,
+            doubleClick: args.double_click
+          }),
+        (r) => `desktop_input(${r.action}) on '${r.target}': ${r.detail}`,
+        (r) => ({ action: r.action, target: r.target })
+      )
+  );
+
+  // 62. adb_dumpsys
+  server.registerTool(
+    "adb_dumpsys",
+    {
+      title: "Android Dumpsys Performance & System Metrics",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Collects Android system diagnostics via adb shell dumpsys (meminfo, gfxinfo, power, batterystats, activity, or window), optionally scoped to a specific package_name.",
+      inputSchema: {
+        service: z.enum(["meminfo", "gfxinfo", "power", "batterystats", "activity", "window"]),
+        package_name: z.string().optional().describe("Optional Android package name to scope meminfo/gfxinfo."),
+        serial: z.string().optional().describe("Optional device serial."),
+        max_chars: z.number().int().min(1000).max(60000).optional().default(24000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_dumpsys",
+        undefined,
+        () =>
+          adbDumpsys({
+            service: args.service,
+            packageName: args.package_name,
+            serial: args.serial,
+            maxChars: args.max_chars
+          }),
+        (r) => `Collected dumpsys ${r.service}${r.packageName ? ` (${r.packageName})` : ""}${r.truncated ? " [truncated]" : ""}.`,
+        (r) => ({ service: r.service, packageName: r.packageName, truncated: r.truncated })
+      )
+  );
+
+  // 63. adb_tap_swipe
+  server.registerTool(
+    "adb_tap_swipe",
+    {
+      title: "Android Touch, Swipe & Key Input",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Sends touch tap, swipe gesture, text input, or keyevent (e.g. KEYCODE_BACK, KEYCODE_HOME) to a connected Android device for automated UI testing.",
+      inputSchema: {
+        action: z.enum(["tap", "swipe", "text", "keyevent"]),
+        x: z.number().int().optional().describe("Start X coordinate for tap or swipe."),
+        y: z.number().int().optional().describe("Start Y coordinate for tap or swipe."),
+        x2: z.number().int().optional().describe("End X coordinate for swipe."),
+        y2: z.number().int().optional().describe("End Y coordinate for swipe."),
+        duration_ms: z.number().int().min(50).max(5000).optional().default(300),
+        text: z.string().optional().describe("Text string for action='text'."),
+        keycode: z.string().optional().describe("Android keycode name or number for action='keyevent' (e.g. KEYCODE_BACK)."),
+        serial: z.string().optional().describe("Optional device serial."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_tap_swipe",
+        undefined,
+        () =>
+          adbTapSwipe({
+            action: args.action,
+            x: args.x,
+            y: args.y,
+            x2: args.x2,
+            y2: args.y2,
+            durationMs: args.duration_ms,
+            text: args.text,
+            keycode: args.keycode,
+            serial: args.serial
+          }),
+        (r) => `adb_tap_swipe: ${r.detail}.`,
+        (r) => ({ action: r.action })
+      )
+  );
+
   return server;
 }
 
@@ -2386,7 +2670,9 @@ export interface RegisteredToolCatalogItem {
 }
 
 function inferToolCategory(name: string): string {
-  if (name.startsWith("fs_") || name.startsWith("code_")) return "文件与代码";
+  if (name.startsWith("fs_") || name.startsWith("code_") || name === "archive_extract" || name === "file_hash") {
+    return "文件与代码";
+  }
   if (name.startsWith("git_")) return "Git 版本控制";
   if (name.startsWith("adb_") || name === "apk_inspect") return "Android & ADB";
   if (name.startsWith("browser_") || name.startsWith("desktop_")) return "浏览器与桌面视觉";
@@ -2407,7 +2693,8 @@ function inferToolCategory(name: string): string {
     name === "list_tasks" ||
     name === "list_models" ||
     name === "list_conversations" ||
-    name === "project_diagnostics"
+    name === "project_diagnostics" ||
+    name === "pkg_audit_outdated"
   ) {
     return "引擎、命令与诊断";
   }
