@@ -1,12 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertCircle,
   ArrowDown,
+  BookOpen,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  Circle,
   Cpu,
   FileDiff,
   FolderOpen,
+  History,
+  ListTodo,
+  Loader2,
   Lock,
   Maximize2,
   Minimize2,
@@ -17,6 +26,7 @@ import {
   Radio,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   Shield,
   SlidersHorizontal,
@@ -41,8 +51,10 @@ import {
   type GitState,
   type MainTab,
   type ManagedProcessInfo,
+  type ProjectMemorySnapshot,
   type SessionFileChange,
   type StreamFilter,
+  type WorkbenchTaskPlan,
   type WorkbenchToolEvent
 } from "./types";
 import {
@@ -84,6 +96,7 @@ type TimelineBlock =
       added: number;
       removed: number;
       stepCount: number;
+      turnCheckpointId?: string;
     }
   | { kind: "single"; key: string; event: WorkbenchToolEvent }
   | { kind: "explore"; key: string; events: WorkbenchToolEvent[] };
@@ -167,15 +180,20 @@ function groupEventsIntoTimeline(
 
     if (filtered.length === 0) return;
 
-    if (showDividers) {
-      let added = 0;
-      let removed = 0;
-      for (const e of turnEvents) {
-        if (isEditTool(e.tool) && e.status === "success" && e.diff) {
-          added += e.diff.addedLines;
-          removed += e.diff.removedLines;
-        }
+    let added = 0;
+    let removed = 0;
+    let turnCheckpointId: string | undefined;
+    for (const e of turnEvents) {
+      if (isEditTool(e.tool) && e.status === "success" && e.diff) {
+        added += e.diff.addedLines;
+        removed += e.diff.removedLines;
       }
+      if (e.turnCheckpointId) {
+        turnCheckpointId = e.turnCheckpointId;
+      }
+    }
+
+    if (showDividers || turnCheckpointId) {
       blocks.push({
         kind: "turn_divider",
         key: `turn_${tIdx}_${filtered[0].id}`,
@@ -183,7 +201,8 @@ function groupEventsIntoTimeline(
         timestamp: turnEvents[0].timestamp,
         added,
         removed,
-        stepCount: turnEvents.length
+        stepCount: turnEvents.length,
+        turnCheckpointId
       });
     }
 
@@ -259,6 +278,27 @@ export default function App() {
   const [procAutoPoll, setProcAutoPoll] = useState(true);
   const [accentHex, setAccentHex] = useState<string>(() => loadSavedAccent());
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [taskPlan, setTaskPlan] = useState<WorkbenchTaskPlan | null>(null);
+  const [planCollapsed, setPlanCollapsed] = useState(false);
+  const [memoryModal, setMemoryModal] = useState<{
+    open: boolean;
+    loading: boolean;
+    saving: boolean;
+    tab: "rules" | "memory";
+    rules: string;
+    memory: string;
+    rulesPath: string;
+    memoryPath: string;
+  }>({
+    open: false,
+    loading: false,
+    saving: false,
+    tab: "rules",
+    rules: "",
+    memory: "",
+    rulesPath: "",
+    memoryPath: ""
+  });
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -351,6 +391,7 @@ export default function App() {
         events: WorkbenchToolEvent[];
         processes?: ManagedProcessInfo[];
         readOnlyMode?: boolean;
+        plan?: WorkbenchTaskPlan | null;
       }>("/api/workbench/state");
       if (data.csrfToken) setCsrfToken(data.csrfToken);
       setWorkspace(data.currentWorkspace || "");
@@ -358,6 +399,7 @@ export default function App() {
       setEvents(Array.isArray(data.events) ? data.events : []);
       if (Array.isArray(data.processes)) setProcesses(data.processes);
       if (typeof data.readOnlyMode === "boolean") setReadOnlyMode(data.readOnlyMode);
+      if (data.plan !== undefined) setTaskPlan(data.plan);
       if (data.currentWorkspace) {
         void refreshGit(data.currentWorkspace);
       }
@@ -414,6 +456,7 @@ export default function App() {
             workspace?: string;
             recentWorkspaces?: string[];
             readOnlyMode?: boolean;
+            plan?: WorkbenchTaskPlan | null;
           };
           if (
             (data.type === "tool_start" ||
@@ -454,6 +497,8 @@ export default function App() {
             void refreshGit(data.workspace);
           } else if (data.type === "read_only_changed" && typeof data.readOnlyMode === "boolean") {
             setReadOnlyMode(data.readOnlyMode);
+          } else if (data.type === "plan_updated") {
+            setTaskPlan(data.plan ?? null);
           } else if (data.type === "file_changed") {
             void refreshGit();
           }
@@ -545,6 +590,10 @@ export default function App() {
         }
         if (procModal) {
           setProcModal(null);
+          return;
+        }
+        if (memoryModal.open) {
+          setMemoryModal((prev) => ({ ...prev, open: false }));
           return;
         }
       }
@@ -644,6 +693,62 @@ export default function App() {
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : "切换只读模式失败", "err");
+    }
+  };
+
+  const handleClearPlan = async () => {
+    try {
+      await api("/api/workbench/plan/clear", { method: "POST" });
+      setTaskPlan(null);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "关闭计划失败", "err");
+    }
+  };
+
+  const handleOpenMemoryModal = async () => {
+    setMemoryModal((prev) => ({ ...prev, open: true, loading: true }));
+    try {
+      const res = await api<ProjectMemorySnapshot>(
+        `/api/workbench/memory?dir=${encodeURIComponent(workspaceRef.current)}`
+      );
+      setMemoryModal((prev) => ({
+        ...prev,
+        open: true,
+        loading: false,
+        rules: res.rules || "",
+        memory: res.memory || "",
+        rulesPath: res.rulesPath || "",
+        memoryPath: res.memoryPath || ""
+      }));
+    } catch (err) {
+      setMemoryModal((prev) => ({ ...prev, loading: false }));
+      notify(err instanceof Error ? err.message : "加载项目记忆失败", "err");
+    }
+  };
+
+  const handleSaveMemoryModal = async () => {
+    setMemoryModal((prev) => ({ ...prev, saving: true }));
+    try {
+      const res = await api<ProjectMemorySnapshot & { ok: boolean }>("/api/workbench/memory", {
+        method: "POST",
+        body: JSON.stringify({
+          dir: workspaceRef.current,
+          rules: memoryModal.rules,
+          memory: memoryModal.memory
+        })
+      });
+      setMemoryModal((prev) => ({
+        ...prev,
+        saving: false,
+        rules: res.rules,
+        memory: res.memory,
+        rulesPath: res.rulesPath,
+        memoryPath: res.memoryPath
+      }));
+      notify("已保存项目规则与长期记忆到 .antigravity/");
+    } catch (err) {
+      setMemoryModal((prev) => ({ ...prev, saving: false }));
+      notify(err instanceof Error ? err.message : "保存失败", "err");
     }
   };
 
@@ -1210,6 +1315,14 @@ export default function App() {
                   <Radio size={12} className={sseConnected ? "icon-ok" : "icon-err"} />
                   {sseConnected ? "实时监听中" : "重连中..."}
                 </span>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  title="查看与编辑当前项目的 Agent 规则与长期记忆 (.antigravity/)"
+                  onClick={() => void handleOpenMemoryModal()}
+                >
+                  <BookOpen size={13} /> 记忆
+                </button>
                 {events.length > 0 && (
                   <>
                     <button
@@ -1248,6 +1361,61 @@ export default function App() {
               </div>
             </div>
 
+            {taskPlan && taskPlan.steps.length > 0 && (() => {
+              const doneCount = taskPlan.steps.filter((s) => s.status === "done").length;
+              const pct = Math.round((doneCount / taskPlan.steps.length) * 100);
+              return (
+                <section className="ag-plan-card" aria-label="Agent 实时任务计划">
+                  <div className="ag-plan-head">
+                    <button
+                      type="button"
+                      className="ag-plan-toggle"
+                      onClick={() => setPlanCollapsed((v) => !v)}
+                    >
+                      <ListTodo size={14} className="ag-plan-icon" />
+                      <span className="ag-plan-title">{taskPlan.title}</span>
+                      <span className="ag-plan-counter tabular">
+                        {doneCount}/{taskPlan.steps.length} ({pct}%)
+                      </span>
+                      {planCollapsed ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="ag-icon-btn"
+                      title="关闭当前任务计划"
+                      onClick={() => void handleClearPlan()}
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  <div className="ag-plan-progress-track">
+                    <div className="ag-plan-progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                  {!planCollapsed && (
+                    <div className="ag-plan-steps">
+                      {taskPlan.steps.map((step) => (
+                        <div key={step.id} className={`ag-plan-step status-${step.status}`}>
+                          <span className="ag-plan-step-icon">
+                            {step.status === "done" ? (
+                              <CheckCircle2 size={13} className="icon-ok" />
+                            ) : step.status === "in_progress" ? (
+                              <Loader2 size={13} className="spin ag-plan-icon" />
+                            ) : step.status === "failed" ? (
+                              <AlertCircle size={13} className="icon-err" />
+                            ) : (
+                              <Circle size={12} className="icon-muted" />
+                            )}
+                          </span>
+                          <span className="ag-plan-step-title">{step.title}</span>
+                          {step.note && <span className="ag-plan-step-note">{step.note}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
+
             {timelineBlocks.length === 0 ? (
               <div className="ag-hero-empty">
                 <div className="ag-hero-glow">
@@ -1282,6 +1450,16 @@ export default function App() {
                           </>
                         )}
                       </span>
+                      {block.turnCheckpointId && (
+                        <button
+                          type="button"
+                          className="ag-turn-rollback-btn"
+                          title="将本轮所有被修改/新建的文件一键恢复到本轮开始前的状态"
+                          onClick={() => handleRestoreCheckpoint(block.turnCheckpointId!)}
+                        >
+                          <History size={11} /> 撤回本轮
+                        </button>
+                      )}
                       <span className="ag-turn-line" />
                     </div>
                   ) : block.kind === "explore" ? (
@@ -1433,6 +1611,77 @@ export default function App() {
             <pre ref={procLogsRef} className="ag-proc-modal-logs">
               {procModal.loading ? "加载日志中..." : procModal.logs}
             </pre>
+          </div>
+        </div>
+      )}
+
+      {memoryModal.open && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setMemoryModal((prev) => ({ ...prev, open: false }))}
+        >
+          <div className="ag-proc-modal ag-memory-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="ag-lightbox-head">
+              <div className="ag-proc-modal-title">
+                <BookOpen size={14} className="ag-plan-icon" />
+                <span>项目记忆与 Agent 规则</span>
+                <span className="bridge-status-tag muted">{baseName(workspace || "当前工作区")}</span>
+              </div>
+              <div className="ag-head-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={memoryModal.loading || memoryModal.saving}
+                  onClick={() => void handleSaveMemoryModal()}
+                >
+                  <Save size={12} /> {memoryModal.saving ? "保存中..." : "保存"}
+                </button>
+                <button
+                  type="button"
+                  className="ag-icon-btn"
+                  onClick={() => setMemoryModal((prev) => ({ ...prev, open: false }))}
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div className="ag-proc-tabs">
+              <button
+                type="button"
+                className={`ag-proc-tab ${memoryModal.tab === "rules" ? "active" : ""}`}
+                onClick={() => setMemoryModal((prev) => ({ ...prev, tab: "rules" }))}
+              >
+                项目规范 (.antigravity/rules.md)
+              </button>
+              <button
+                type="button"
+                className={`ag-proc-tab ${memoryModal.tab === "memory" ? "active" : ""}`}
+                onClick={() => setMemoryModal((prev) => ({ ...prev, tab: "memory" }))}
+              >
+                长期记忆 (.antigravity/memory.md)
+              </button>
+            </div>
+
+            <div className="ag-memory-body">
+              {memoryModal.loading ? (
+                <div className="ag-empty-detail">加载项目记忆中...</div>
+              ) : memoryModal.tab === "rules" ? (
+                <textarea
+                  className="ag-memory-textarea"
+                  value={memoryModal.rules}
+                  onChange={(e) => setMemoryModal((prev) => ({ ...prev, rules: e.target.value }))}
+                  placeholder="写下项目构建命令、代码规范、UI 风格偏好（例如：使用 pnpm、修改 GUI 后执行 build-gui.ps1 -Detached、保持纯黑液态玻璃风格）..."
+                />
+              ) : (
+                <textarea
+                  className="ag-memory-textarea"
+                  value={memoryModal.memory}
+                  onChange={(e) => setMemoryModal((prev) => ({ ...prev, memory: e.target.value }))}
+                  placeholder="记录项目架构笔记、踩坑经验与关键路径，AI 下次开启新对话时可通过 memory_read 自动加载..."
+                />
+              )}
+            </div>
           </div>
         </div>
       )}

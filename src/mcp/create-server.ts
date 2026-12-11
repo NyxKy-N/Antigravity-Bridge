@@ -16,6 +16,7 @@ import {
   readWindowsClipboard,
   writeWindowsClipboard
 } from "../local/clipboard-tools.js";
+import { ProjectMemoryStore } from "../local/memory-store.js";
 import { BackgroundProcessManager } from "../local/process-manager.js";
 import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
 import type { AuditLogger } from "../security/audit-log.js";
@@ -31,6 +32,7 @@ export interface McpBridgeDeps {
   localTools: LocalWorkspaceTools;
   processManager?: BackgroundProcessManager;
   checkpointManager?: CheckpointManager;
+  memoryStore?: ProjectMemoryStore;
   auditLogger: AuditLogger;
   workbenchBus?: WorkbenchEventBus;
 }
@@ -119,7 +121,30 @@ export function createAntigravityMcpServer(
     version: "1.0.0"
   });
 
-  // Intercept non-read-only tools when Workbench Read-Only Safety Mode is enabled
+  const ensureCheckpointManager = () => {
+    if (!deps.checkpointManager) {
+      deps.checkpointManager = new CheckpointManager(deps.config.dataDir, deps.config.allowedRoots);
+    }
+    return deps.checkpointManager;
+  };
+
+  const ensureMemoryStore = () => {
+    if (!deps.memoryStore) {
+      deps.memoryStore = new ProjectMemoryStore(deps.config.allowedRoots);
+    }
+    return deps.memoryStore;
+  };
+
+  const AUTO_CHECKPOINT_TOOLS = new Set([
+    "fs_write_file",
+    "fs_edit_file",
+    "fs_multi_edit",
+    "fs_move_file",
+    "fs_delete_file"
+  ]);
+
+  // Intercept non-read-only tools when Workbench Read-Only Safety Mode is enabled,
+  // and silently capture pre-modification file backups into the current turn checkpoint.
   const rawRegisterTool = server.registerTool.bind(server) as (...params: unknown[]) => unknown;
   (server as unknown as { registerTool: (...params: unknown[]) => unknown }).registerTool = (
     name: unknown,
@@ -146,6 +171,42 @@ export function createAntigravityMcpServer(
           );
         }
       }
+
+      if (toolName === "report_thought") {
+        deps.workbenchBus?.resetTurnCheckpoint();
+      } else if (AUTO_CHECKPOINT_TOOLS.has(toolName) && deps.workbenchBus) {
+        try {
+          const targetPaths: string[] = [];
+          if (typeof args?.path === "string" && args.path.trim()) {
+            targetPaths.push(args.path.trim());
+          }
+          if (typeof args?.source_path === "string" && args.source_path.trim()) {
+            targetPaths.push(args.source_path.trim());
+          }
+          if (typeof args?.dest_path === "string" && args.dest_path.trim()) {
+            targetPaths.push(args.dest_path.trim());
+          }
+          if (targetPaths.length > 0) {
+            const wsDir = deps.workbenchBus.getCurrentWorkspace();
+            const turnCpId = deps.workbenchBus.getOrCreateTurnCheckpointId(wsDir);
+            const cpMgr = ensureCheckpointManager();
+            for (const fp of targetPaths) {
+              cpMgr.captureFileIntoCheckpoint({
+                checkpointId: turnCpId,
+                workingDir: wsDir,
+                filePath: fp,
+                label: "Auto turn checkpoint"
+              });
+            }
+            if (activeEventId) {
+              deps.workbenchBus.updateEvent(activeEventId, { turnCheckpointId: turnCpId });
+            }
+          }
+        } catch {
+          // Never block a file operation if silent turn checkpoint capture fails
+        }
+      }
+
       return origHandler(args, extra);
     };
 
@@ -1493,6 +1554,147 @@ export function createAntigravityMcpServer(
         () => writeWindowsClipboard(args.text),
         (r) => `Copied ${r.bytesWritten} bytes to Windows clipboard.`,
         (r) => ({ bytesWritten: r.bytesWritten })
+      )
+  );
+
+  // 34. plan_set
+  server.registerTool(
+    "plan_set",
+    {
+      title: "Set Live Task Plan",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Sets or replaces the live Agent task checklist displayed pinned at the top of the Antigravity Bridge Workbench so the user can track multi-step progress in real time.",
+      inputSchema: {
+        title: z.string().min(1).max(160).describe("Short goal heading for the current task plan."),
+        working_dir: z.string().optional().describe("Optional active workspace path."),
+        steps: z
+          .array(
+            z.object({
+              id: z.string().min(1).max(40).optional().describe("Optional step ID (defaults to step_1, step_2...)."),
+              title: z.string().min(1).max(200).describe("Concise step description."),
+              status: z
+                .enum(["pending", "in_progress", "done", "failed"])
+                .optional()
+                .default("pending"),
+              note: z.string().max(300).optional()
+            })
+          )
+          .min(1)
+          .max(20)
+          .describe("Ordered checklist of steps to execute.")
+      }
+    },
+    (args) =>
+      runAudited(
+        "plan_set",
+        args.working_dir,
+        () => {
+          if (!deps.workbenchBus) {
+            throw new Error("Workbench event bus is not initialized.");
+          }
+          return deps.workbenchBus.setPlan({
+            title: args.title,
+            workingDir: args.working_dir,
+            steps: args.steps
+          });
+        },
+        (plan) => `Updated live plan '${plan.title}' with ${plan.steps.length} step(s).`,
+        (plan) => ({ title: plan.title, stepCount: plan.steps.length })
+      )
+  );
+
+  // 35. plan_update_step
+  server.registerTool(
+    "plan_update_step",
+    {
+      title: "Update Task Plan Step",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Updates the status (pending, in_progress, done, failed) and optional note of a step in the live Workbench task plan.",
+      inputSchema: {
+        step_id: z.string().min(1).describe("The step id from plan_set (e.g. step_1)."),
+        status: z.enum(["pending", "in_progress", "done", "failed"]),
+        note: z.string().max(300).optional().describe("Optional progress or error note for this step.")
+      }
+    },
+    (args) =>
+      runAudited(
+        "plan_update_step",
+        undefined,
+        () => {
+          if (!deps.workbenchBus) {
+            throw new Error("Workbench event bus is not initialized.");
+          }
+          const updated = deps.workbenchBus.updatePlanStep({
+            stepId: args.step_id,
+            status: args.status,
+            note: args.note
+          });
+          if (!updated) {
+            throw new Error(`Plan step not found: ${args.step_id}`);
+          }
+          return updated;
+        },
+        () => `Updated plan step '${args.step_id}' -> ${args.status}.`,
+        () => ({ stepId: args.step_id, status: args.status })
+      )
+  );
+
+  // 36. memory_read
+  server.registerTool(
+    "memory_read",
+    {
+      title: "Read Project Memory & Rules",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Reads persistent project rules (.antigravity/rules.md) and long-term memory (.antigravity/memory.md) for a workspace so the Agent remembers build commands, conventions, and past findings across conversations.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "memory_read",
+        args.working_dir,
+        () => ensureMemoryStore().read(args.working_dir),
+        (snap) =>
+          `Loaded project memory for ${snap.workingDir} (rules: ${snap.rules.length} chars, memory: ${snap.memory.length} chars).`,
+        (snap) => ({ rulesLen: snap.rules.length, memoryLen: snap.memory.length })
+      )
+  );
+
+  // 37. memory_write
+  server.registerTool(
+    "memory_write",
+    {
+      title: "Write Project Memory or Rules",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Writes or appends persistent project rules (.antigravity/rules.md) or long-term memory (.antigravity/memory.md) inside a workspace.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        target: z.enum(["rules", "memory"]).describe("Which document to update: 'rules' or 'memory'."),
+        content: z.string().describe("Markdown content to write or append."),
+        append: z.boolean().optional().default(false).describe("If true, appends to existing content instead of overwriting."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "memory_write",
+        args.working_dir,
+        () =>
+          ensureMemoryStore().write({
+            workingDir: args.working_dir,
+            target: args.target,
+            content: args.content,
+            append: args.append
+          }),
+        (snap) =>
+          `${args.append ? "Appended to" : "Updated"} .antigravity/${args.target}.md in ${snap.workingDir}.`,
+        () => ({ target: args.target, append: args.append, chars: args.content.length })
       )
   );
 

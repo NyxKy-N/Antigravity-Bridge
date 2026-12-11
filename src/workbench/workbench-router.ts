@@ -5,6 +5,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Router, type NextFunction, type Request, type Response } from "express";
 import { validateWorkingDir } from "../agy/binary-locator.js";
+import { CheckpointManager } from "../local/checkpoint-manager.js";
+import { ProjectMemoryStore } from "../local/memory-store.js";
 import type { McpBridgeDeps } from "../mcp/create-server.js";
 import { OAuthStore, timingSafeEqualStr } from "../security/oauth-store.js";
 
@@ -421,6 +423,7 @@ export function createWorkbenchRouter(
       recentWorkspaces: bus?.getRecentWorkspaces() ?? [process.cwd()],
       events: bus?.getEvents(120) ?? [],
       readOnlyMode: bus?.isReadOnlyMode() ?? false,
+      plan: bus?.getPlan() ?? null,
       tasks: deps.taskManager.listTasks(30),
       processes: deps.processManager?.list() ?? [],
       health: {
@@ -863,8 +866,7 @@ export function createWorkbenchRouter(
   router.post("/api/workbench/checkpoints/:checkpointId/restore", requireLocalAccess, (req, res) => {
     try {
       if (!deps.checkpointManager) {
-        res.status(400).json({ ok: false, error: "Checkpoint manager not initialized." });
-        return;
+        deps.checkpointManager = new CheckpointManager(deps.config.dataDir, deps.config.allowedRoots);
       }
       const checkpointId = String(req.params.checkpointId || "").trim();
       const result = deps.checkpointManager.restore(checkpointId);
@@ -950,6 +952,51 @@ export function createWorkbenchRouter(
 
   router.get("/api/workbench/audit", requireLocalAccess, (_req, res) => {
     res.json(deps.auditLogger.getSummary(500));
+  });
+
+  router.post("/api/workbench/plan/clear", requireLocalAccess, (_req, res) => {
+    deps.workbenchBus?.clearPlan();
+    res.json({ ok: true });
+  });
+
+  const getMemoryStore = () => {
+    if (!deps.memoryStore) {
+      deps.memoryStore = new ProjectMemoryStore(deps.config.allowedRoots);
+    }
+    return deps.memoryStore;
+  };
+
+  router.get("/api/workbench/memory", requireLocalAccess, (req, res) => {
+    try {
+      const dir =
+        typeof req.query.dir === "string" && req.query.dir.trim()
+          ? req.query.dir.trim()
+          : deps.workbenchBus?.getCurrentWorkspace() ?? process.cwd();
+      res.json(getMemoryStore().read(dir));
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  router.post("/api/workbench/memory", requireLocalAccess, (req, res) => {
+    try {
+      const dir =
+        typeof req.body?.dir === "string" && req.body.dir.trim()
+          ? req.body.dir.trim()
+          : deps.workbenchBus?.getCurrentWorkspace() ?? process.cwd();
+      const rules = typeof req.body?.rules === "string" ? req.body.rules : undefined;
+      const memory = typeof req.body?.memory === "string" ? req.body.memory : undefined;
+      const snapshot = getMemoryStore().write({
+        workingDir: dir,
+        target: "both",
+        rules,
+        memory,
+        append: false
+      });
+      res.json({ ok: true, ...snapshot });
+    } catch (err) {
+      res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   return router;

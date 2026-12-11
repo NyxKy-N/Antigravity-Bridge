@@ -119,6 +119,72 @@ export class CheckpointManager {
     return manifest;
   }
 
+  /**
+   * Captures a single file's pre-modification state into a turn-level checkpoint.
+   * If the file was already captured in this checkpoint, its original pre-turn backup is preserved.
+   */
+  captureFileIntoCheckpoint(options: {
+    checkpointId: string;
+    workingDir: string;
+    filePath: string;
+    label?: string;
+  }): CheckpointManifest | null {
+    const safeId = options.checkpointId.trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(safeId)) return null;
+
+    const cwd = validateWorkingDir(options.workingDir, this.allowedRoots);
+    const candidate = path.isAbsolute(options.filePath)
+      ? options.filePath
+      : path.resolve(cwd, options.filePath);
+    const fullPath = validateWritablePath(candidate, this.allowedRoots);
+
+    const cpDir = path.join(this.rootDir, safeId);
+    const filesDir = path.join(cpDir, "files");
+    const manifestPath = path.join(cpDir, "manifest.json");
+    fs.mkdirSync(filesDir, { recursive: true });
+
+    let manifest: CheckpointManifest;
+    if (fs.existsSync(manifestPath)) {
+      manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as CheckpointManifest;
+    } else {
+      manifest = {
+        checkpointId: safeId,
+        label: options.label?.trim() || "Auto turn checkpoint",
+        workingDir: cwd,
+        createdAt: new Date().toISOString(),
+        files: []
+      };
+    }
+
+    const lower = fullPath.toLowerCase();
+    if (manifest.files.some((f) => f.originalPath.toLowerCase() === lower)) {
+      return manifest;
+    }
+    if (manifest.files.length >= MAX_CHECKPOINT_FILES) {
+      return manifest;
+    }
+
+    if (!fs.existsSync(fullPath)) {
+      manifest.files.push({ originalPath: fullPath, existed: false });
+    } else {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size > MAX_SINGLE_FILE_BYTES) {
+        return manifest;
+      }
+      const backupName = `${manifest.files.length}_${path.basename(fullPath).replace(/[^a-zA-Z0-9._-]/g, "_")}`;
+      fs.copyFileSync(fullPath, path.join(filesDir, backupName));
+      manifest.files.push({
+        originalPath: fullPath,
+        existed: true,
+        backupRelPath: backupName,
+        bytes: stat.size
+      });
+    }
+
+    fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+    return manifest;
+  }
+
   restore(checkpointId: string): {
     checkpointId: string;
     restoredCount: number;

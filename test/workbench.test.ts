@@ -425,4 +425,156 @@ describe("Antigravity Visual Companion Workbench", () => {
     expect(stopAllRes.status).toBe(200);
     expect(((await stopAllRes.json()) as { ok: boolean; stoppedCount: number }).ok).toBe(true);
   });
+
+  it("supports live task plan, persistent project memory, and turn-level auto-checkpoint rollback", async () => {
+    const { config, workDir, app } = setupHarness();
+    const baseUrl = await listenLocal(app);
+
+    const stateRes = await fetch(`${baseUrl}/api/workbench/state`);
+    const stateJson = (await stateRes.json()) as { csrfToken: string };
+    const authHeaders = {
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+      Authorization: `Bearer ${config.secrets.bearerToken}`
+    };
+
+    // 1. Live task plan set & step update
+    const planSetRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 21,
+        method: "tools/call",
+        params: {
+          name: "plan_set",
+          arguments: {
+            title: "Agent Refactor",
+            working_dir: workDir,
+            steps: [
+              { id: "s1", title: "Inspect files", status: "in_progress" },
+              { id: "s2", title: "Apply patch", status: "pending" }
+            ]
+          }
+        }
+      })
+    });
+    expect(planSetRes.status).toBe(200);
+
+    const planUpdateRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 22,
+        method: "tools/call",
+        params: {
+          name: "plan_update_step",
+          arguments: { step_id: "s1", status: "done", note: "All clear" }
+        }
+      })
+    });
+    expect(planUpdateRes.status).toBe(200);
+
+    const stateAfterPlan = (await (await fetch(`${baseUrl}/api/workbench/state`)).json()) as {
+      plan?: { title: string; steps: Array<{ id: string; status: string; note?: string }> } | null;
+    };
+    expect(stateAfterPlan.plan?.title).toBe("Agent Refactor");
+    expect(stateAfterPlan.plan?.steps[0]).toMatchObject({ id: "s1", status: "done", note: "All clear" });
+
+    // 2. Persistent project memory & rules via MCP and Workbench API
+    const memWriteRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 23,
+        method: "tools/call",
+        params: {
+          name: "memory_write",
+          arguments: {
+            working_dir: workDir,
+            target: "rules",
+            content: "Always use pnpm and pure black AMOLED UI."
+          }
+        }
+      })
+    });
+    expect(memWriteRes.status).toBe(200);
+
+    const memApiRes = await fetch(`${baseUrl}/api/workbench/memory?dir=${encodeURIComponent(workDir)}`);
+    expect(memApiRes.status).toBe(200);
+    const memSnap = (await memApiRes.json()) as { rules: string; rulesExists: boolean };
+    expect(memSnap.rulesExists).toBe(true);
+    expect(memSnap.rules).toContain("AMOLED");
+
+    // 3. Turn-level auto-checkpoint silently backs up pre-turn state & restores cleanly
+    const existingFile = path.join(workDir, "keep.txt");
+    const newFile = path.join(workDir, "created-in-turn.txt");
+    fs.writeFileSync(existingFile, "original-content\n", "utf8");
+
+    await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 24,
+        method: "tools/call",
+        params: {
+          name: "fs_write_file",
+          arguments: { path: existingFile, content: "mutated-v1\n" }
+        }
+      })
+    });
+    await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 25,
+        method: "tools/call",
+        params: {
+          name: "fs_write_file",
+          arguments: { path: existingFile, content: "mutated-v2\n" }
+        }
+      })
+    });
+    await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 26,
+        method: "tools/call",
+        params: {
+          name: "fs_write_file",
+          arguments: { path: newFile, content: "brand-new\n" }
+        }
+      })
+    });
+
+    const stateAfterEdits = (await (await fetch(`${baseUrl}/api/workbench/state`)).json()) as {
+      events: Array<{ tool: string; turnCheckpointId?: string }>;
+    };
+    const turnCpId = stateAfterEdits.events.find((e) => e.turnCheckpointId)?.turnCheckpointId;
+    expect(turnCpId).toBeTruthy();
+
+    const restoreRes = await fetch(
+      `${baseUrl}/api/workbench/checkpoints/${encodeURIComponent(turnCpId!)}/restore`,
+      {
+        method: "POST",
+        headers: { "X-Workbench-Token": stateJson.csrfToken }
+      }
+    );
+    expect(restoreRes.status).toBe(200);
+    expect(fs.readFileSync(existingFile, "utf8")).toBe("original-content\n");
+    expect(fs.existsSync(newFile)).toBe(false);
+
+    // Clear plan
+    const clearPlanRes = await fetch(`${baseUrl}/api/workbench/plan/clear`, {
+      method: "POST",
+      headers: { "X-Workbench-Token": stateJson.csrfToken }
+    });
+    expect(clearPlanRes.status).toBe(200);
+  });
 });

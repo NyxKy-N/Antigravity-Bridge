@@ -23,8 +23,35 @@ export interface WorkbenchToolEvent {
   diff?: WorkbenchEventDiff;
   hasImage?: boolean;
   checkpointId?: string;
+  turnCheckpointId?: string;
   procId?: string;
   error?: string;
+}
+
+export type WorkbenchPlanStepStatus = "pending" | "in_progress" | "done" | "failed";
+
+export interface WorkbenchPlanStep {
+  id: string;
+  title: string;
+  status: WorkbenchPlanStepStatus;
+  note?: string;
+}
+
+export interface WorkbenchTaskPlan {
+  title: string;
+  workingDir?: string;
+  updatedAt: string;
+  steps: WorkbenchPlanStep[];
+}
+
+export interface ProjectMemorySnapshot {
+  workingDir: string;
+  rulesPath: string;
+  memoryPath: string;
+  rules: string;
+  memory: string;
+  rulesExists: boolean;
+  memoryExists: boolean;
 }
 
 export interface ManagedProcessInfo {

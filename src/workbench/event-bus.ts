@@ -3,6 +3,21 @@ import fs from "node:fs";
 import path from "node:path";
 
 export type WorkbenchToolStatus = "running" | "success" | "error";
+export type WorkbenchPlanStepStatus = "pending" | "in_progress" | "done" | "failed";
+
+export interface WorkbenchPlanStep {
+  id: string;
+  title: string;
+  status: WorkbenchPlanStepStatus;
+  note?: string;
+}
+
+export interface WorkbenchTaskPlan {
+  title: string;
+  workingDir?: string;
+  updatedAt: string;
+  steps: WorkbenchPlanStep[];
+}
 
 export interface WorkbenchEventDiff {
   addedLines: number;
@@ -29,6 +44,7 @@ export interface WorkbenchToolEvent {
   diff?: WorkbenchEventDiff;
   hasImage?: boolean;
   checkpointId?: string;
+  turnCheckpointId?: string;
   procId?: string;
   error?: string;
 }
@@ -39,6 +55,7 @@ export type WorkbenchStreamMessage =
   | { type: "tool_end"; event: WorkbenchToolEvent }
   | { type: "workspace_changed"; workspace: string; recentWorkspaces: string[] }
   | { type: "read_only_changed"; readOnlyMode: boolean }
+  | { type: "plan_updated"; plan: WorkbenchTaskPlan | null }
   | {
       type: "file_changed";
       filePath: string;
@@ -89,6 +106,8 @@ export class WorkbenchEventBus {
   private currentWorkspace: string;
   private recentWorkspaces: string[] = [];
   private readOnlyMode = false;
+  private currentPlan: WorkbenchTaskPlan | null = null;
+  private activeTurnCheckpoint: { checkpointId: string; workingDir: string; lastTs: number } | null = null;
 
   constructor(initialWorkspace?: string, dataDir?: string) {
     const fallback = initialWorkspace ? path.resolve(initialWorkspace) : process.cwd();
@@ -109,9 +128,18 @@ export class WorkbenchEventBus {
         currentWorkspace?: unknown;
         recentWorkspaces?: unknown;
         readOnlyMode?: unknown;
+        currentPlan?: unknown;
       };
       if (typeof parsed.readOnlyMode === "boolean") {
         this.readOnlyMode = parsed.readOnlyMode;
+      }
+      if (
+        parsed.currentPlan &&
+        typeof parsed.currentPlan === "object" &&
+        typeof (parsed.currentPlan as WorkbenchTaskPlan).title === "string" &&
+        Array.isArray((parsed.currentPlan as WorkbenchTaskPlan).steps)
+      ) {
+        this.currentPlan = parsed.currentPlan as WorkbenchTaskPlan;
       }
       const validRecent: string[] = [];
       if (Array.isArray(parsed.recentWorkspaces)) {
@@ -203,7 +231,8 @@ export class WorkbenchEventBus {
           {
             currentWorkspace: this.currentWorkspace,
             recentWorkspaces: this.recentWorkspaces,
-            readOnlyMode: this.readOnlyMode
+            readOnlyMode: this.readOnlyMode,
+            currentPlan: this.currentPlan
           },
           null,
           2
@@ -237,6 +266,86 @@ export class WorkbenchEventBus {
       type: "read_only_changed",
       readOnlyMode: this.readOnlyMode
     });
+  }
+
+  getPlan(): WorkbenchTaskPlan | null {
+    return this.currentPlan
+      ? {
+          ...this.currentPlan,
+          steps: this.currentPlan.steps.map((s) => ({ ...s }))
+        }
+      : null;
+  }
+
+  setPlan(options: {
+    title: string;
+    workingDir?: string;
+    steps: Array<{ id?: string; title: string; status?: WorkbenchPlanStepStatus; note?: string }>;
+  }): WorkbenchTaskPlan {
+    const steps: WorkbenchPlanStep[] = options.steps.map((s, idx) => ({
+      id: (s.id && s.id.trim()) || `step_${idx + 1}`,
+      title: s.title.trim(),
+      status: s.status ?? "pending",
+      note: s.note?.trim() || undefined
+    }));
+    this.currentPlan = {
+      title: options.title.trim() || "当前任务计划",
+      workingDir: options.workingDir ? path.resolve(options.workingDir) : this.currentWorkspace,
+      updatedAt: new Date().toISOString(),
+      steps
+    };
+    this.persistWorkspaces();
+    this.broadcast({ type: "plan_updated", plan: this.getPlan() });
+    return this.getPlan()!;
+  }
+
+  updatePlanStep(options: {
+    stepId: string;
+    status: WorkbenchPlanStepStatus;
+    note?: string;
+  }): WorkbenchTaskPlan | null {
+    if (!this.currentPlan) return null;
+    const step = this.currentPlan.steps.find((s) => s.id === options.stepId);
+    if (!step) return null;
+    step.status = options.status;
+    if (options.note !== undefined) {
+      step.note = options.note.trim() || undefined;
+    }
+    this.currentPlan.updatedAt = new Date().toISOString();
+    this.persistWorkspaces();
+    this.broadcast({ type: "plan_updated", plan: this.getPlan() });
+    return this.getPlan();
+  }
+
+  clearPlan(): void {
+    this.currentPlan = null;
+    this.persistWorkspaces();
+    this.broadcast({ type: "plan_updated", plan: null });
+  }
+
+  resetTurnCheckpoint(): void {
+    this.activeTurnCheckpoint = null;
+  }
+
+  getOrCreateTurnCheckpointId(workingDir: string): string {
+    const resolved = path.resolve(workingDir);
+    const now = Date.now();
+    const IDLE_NEW_TURN_MS = 90_000;
+    if (
+      this.activeTurnCheckpoint &&
+      this.activeTurnCheckpoint.workingDir.toLowerCase() === resolved.toLowerCase() &&
+      now - this.activeTurnCheckpoint.lastTs < IDLE_NEW_TURN_MS
+    ) {
+      this.activeTurnCheckpoint.lastTs = now;
+      return this.activeTurnCheckpoint.checkpointId;
+    }
+    const checkpointId = `turn_${now.toString(36)}_${crypto.randomBytes(3).toString("hex")}`;
+    this.activeTurnCheckpoint = {
+      checkpointId,
+      workingDir: resolved,
+      lastTs: now
+    };
+    return checkpointId;
   }
 
   setWorkspace(dir: string): void {
@@ -288,6 +397,14 @@ export class WorkbenchEventBus {
 
   getEventImage(eventId: string): Buffer | undefined {
     return this.eventImages.get(eventId);
+  }
+
+  updateEvent(eventId: string, patch: Partial<WorkbenchToolEvent>): void {
+    const event = this.events.find((e) => e.id === eventId);
+    if (!event) return;
+    Object.assign(event, patch);
+    this.broadcast({ type: "tool_update", event });
+    this.schedulePersistHistory();
   }
 
   subscribe(listener: StreamListener): () => void {
