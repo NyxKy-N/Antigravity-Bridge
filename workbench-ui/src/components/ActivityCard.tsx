@@ -66,7 +66,10 @@ export function ActivityItem({
   const isThoughtOnly = event.tool === "report_thought";
   const isEdit = isEditTool(event.tool);
   const isCmd = isCommandTool(event.tool);
-  const isScreenshot = event.tool === "browser_screenshot" || event.tool === "adb_screencap";
+  const isScreenshot =
+    event.tool === "browser_screenshot" ||
+    event.tool === "browser_interact" ||
+    event.tool === "adb_screencap";
   const isCheckpoint = event.tool === "checkpoint_create";
 
   const [expanded, setExpanded] = useState<boolean>(

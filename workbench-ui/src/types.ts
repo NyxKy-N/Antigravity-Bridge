@@ -157,7 +157,9 @@ export function isCommandTool(tool: string): boolean {
     tool === "run_shell_command" ||
     tool === "run_coding_task" ||
     tool === "proc_start" ||
-    tool === "proc_stop"
+    tool === "proc_stop" ||
+    tool === "adb_shell" ||
+    tool === "project_diagnostics"
   );
 }
 
@@ -174,6 +176,8 @@ export function isReadExploreTool(tool: string): boolean {
     tool === "get_task_status" ||
     tool === "proc_read_logs" ||
     tool === "adb_devices" ||
-    tool === "adb_logcat"
+    tool === "adb_logcat" ||
+    tool === "adb_ui_dump" ||
+    tool === "net_list_ports"
   );
 }

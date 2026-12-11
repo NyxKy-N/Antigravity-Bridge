@@ -8,15 +8,21 @@ import {
   adbCaptureScreen,
   adbInstallApk,
   adbListDevices,
-  adbReadLogcat
+  adbPushPull,
+  adbReadLogcat,
+  adbShell,
+  adbUiDump
 } from "../local/adb-tools.js";
-import { captureBrowserScreenshot } from "../local/browser-tools.js";
+import { captureBrowserScreenshot, runBrowserInteraction } from "../local/browser-tools.js";
 import { CheckpointManager } from "../local/checkpoint-manager.js";
 import {
   readWindowsClipboard,
   writeWindowsClipboard
 } from "../local/clipboard-tools.js";
+import { runProjectDiagnostics } from "../local/diagnostics-tools.js";
+import { performHttpRequest } from "../local/http-tools.js";
 import { ProjectMemoryStore } from "../local/memory-store.js";
+import { killProcessByPort, listListeningPorts } from "../local/network-tools.js";
 import { BackgroundProcessManager } from "../local/process-manager.js";
 import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
 import type { AuditLogger } from "../security/audit-log.js";
@@ -1695,6 +1701,320 @@ export function createAntigravityMcpServer(
         (snap) =>
           `${args.append ? "Appended to" : "Updated"} .antigravity/${args.target}.md in ${snap.workingDir}.`,
         () => ({ target: args.target, append: args.append, chars: args.content.length })
+      )
+  );
+
+  // 38. project_diagnostics
+  server.registerTool(
+    "project_diagnostics",
+    {
+      title: "Run Project Diagnostics",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Auto-detects project type (TypeScript, C#, Python, Gradle/Kotlin, or custom command), runs type-checking/build diagnostics, and returns structured { file, line, column, severity, code, message } errors for rapid self-repair.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the project directory."),
+        kind: z
+          .enum(["auto", "typescript", "csharp", "python", "gradle"])
+          .optional()
+          .default("auto")
+          .describe("Project type override (default: 'auto')."),
+        command: z.string().optional().describe("Optional custom diagnostics command to execute."),
+        timeout_seconds: z.number().min(5).max(300).optional().default(90),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "project_diagnostics",
+        args.working_dir,
+        () =>
+          runProjectDiagnostics(
+            {
+              workingDir: args.working_dir,
+              kind: args.kind,
+              command: args.command,
+              timeoutSeconds: args.timeout_seconds
+            },
+            deps.config.allowedRoots
+          ),
+        (r) =>
+          `Diagnostics (${r.detectedKind}) finished with exit ${r.exitCode ?? "null"}: ${r.errorCount} error(s), ${r.warningCount} warning(s).`,
+        (r) => ({
+          kind: r.detectedKind,
+          exitCode: r.exitCode,
+          errors: r.errorCount,
+          warnings: r.warningCount
+        })
+      )
+  );
+
+  // 39. browser_interact
+  server.registerTool(
+    "browser_interact",
+    {
+      title: "Interactive Headless Browser Test",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Opens a URL in headless Chrome/Edge, executes a sequence of interactive actions (click, fill, wait, wait_selector, scroll, evaluate), collects console errors and failed HTTP requests (4xx/5xx), and optionally captures a PNG screenshot.",
+      inputSchema: {
+        url: z.string().min(1).describe("Target HTTP/HTTPS URL to open."),
+        actions: z
+          .array(
+            z.object({
+              type: z.enum(["click", "fill", "wait", "wait_selector", "evaluate", "scroll"]),
+              selector: z.string().optional().describe("CSS selector for click, fill, or wait_selector."),
+              value: z.string().optional().describe("Text value for fill."),
+              script: z.string().optional().describe("JavaScript expression for evaluate."),
+              ms: z.number().int().optional().describe("Milliseconds for wait/wait_selector, or pixels for scroll.")
+            })
+          )
+          .max(30)
+          .optional()
+          .default([]),
+        width: z.number().int().min(320).max(2560).optional().default(1280),
+        height: z.number().int().min(240).max(2160).optional().default(800),
+        full_page: z.boolean().optional().default(false),
+        wait_ms: z.number().int().min(0).max(10000).optional().default(500),
+        capture_screenshot: z.boolean().optional().default(true),
+        save_path: z.string().optional().describe("Optional absolute file path to save the screenshot PNG."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    async (args) => {
+      try {
+        const res = await runBrowserInteraction(
+          {
+            url: args.url,
+            actions: args.actions,
+            width: args.width,
+            height: args.height,
+            fullPage: args.full_page,
+            waitMs: args.wait_ms,
+            captureScreenshot: args.capture_screenshot,
+            savePath: args.save_path
+          },
+          deps.config.allowedRoots
+        );
+        if (activeEventId && res.base64Png) {
+          deps.workbenchBus?.setEventImage(activeEventId, Buffer.from(res.base64Png, "base64"));
+        }
+        deps.auditLogger.log(authContext, {
+          tool: "browser_interact",
+          outcome: "success",
+          details: {
+            url: res.finalUrl,
+            steps: res.steps.length,
+            errors: res.errors.length,
+            failedRequests: res.failedRequests.length
+          }
+        });
+        const { base64Png, ...meta } = res;
+        const content: Array<
+          | { type: "text"; text: string }
+          | { type: "image"; data: string; mimeType: string }
+        > = [
+          {
+            type: "text",
+            text: `Ran ${res.steps.length} browser action(s) on ${res.finalUrl} (console errors: ${res.errors.length}, failed requests: ${res.failedRequests.length}).\n\n${JSON.stringify(meta, null, 2)}`
+          }
+        ];
+        if (base64Png) {
+          content.push({ type: "image", data: base64Png, mimeType: "image/png" });
+        }
+        return { content };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "browser_interact",
+          outcome: "error",
+          details: { url: args.url, error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
+  );
+
+  // 40. adb_shell
+  server.registerTool(
+    "adb_shell",
+    {
+      title: "Run ADB Shell Command",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Executes a shell command on a connected Android device via adb shell, with optional root execution (su -c) for inspecting system modules, cgroups, wakelocks, or services.",
+      inputSchema: {
+        command: z.string().min(1).describe("Android shell command to execute."),
+        serial: z.string().optional().describe("Optional device serial."),
+        use_root: z.boolean().optional().default(false).describe("Wrap command in su -c for root execution."),
+        timeout_seconds: z.number().min(3).max(180).optional().default(30),
+        max_chars: z.number().int().min(500).max(60000).optional().default(24000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_shell",
+        undefined,
+        () =>
+          adbShell({
+            command: args.command,
+            serial: args.serial,
+            useRoot: args.use_root,
+            timeoutSeconds: args.timeout_seconds,
+            maxChars: args.max_chars
+          }),
+        (r) => `adb shell${r.useRoot ? " (root)" : ""} exited with code ${r.exitCode ?? "null"}.`,
+        (r) => ({ exitCode: r.exitCode, useRoot: r.useRoot })
+      )
+  );
+
+  // 41. adb_push_pull
+  server.registerTool(
+    "adb_push_pull",
+    {
+      title: "ADB Push / Pull File",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Transfers a file or directory between local Windows disk and a connected Android device via adb push or adb pull.",
+      inputSchema: {
+        direction: z.enum(["push", "pull"]).describe("'push' (local -> device) or 'pull' (device -> local)."),
+        local_path: z.string().min(1).describe("Absolute local Windows path."),
+        remote_path: z.string().min(1).describe("Remote Android path (e.g. /sdcard/Download/file.log)."),
+        serial: z.string().optional().describe("Optional device serial."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_push_pull",
+        undefined,
+        () =>
+          adbPushPull(
+            {
+              direction: args.direction,
+              localPath: args.local_path,
+              remotePath: args.remote_path,
+              serial: args.serial
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `ADB ${r.direction} completed (${r.localPath} <-> ${r.remotePath}).`,
+        (r) => ({ direction: r.direction, remotePath: r.remotePath })
+      )
+  );
+
+  // 42. adb_ui_dump
+  server.registerTool(
+    "adb_ui_dump",
+    {
+      title: "Dump Android UI Hierarchy",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Captures the current Android screen's UI hierarchy XML via uiautomator dump so the Agent can inspect exact view resource IDs, text, and bounds.",
+      inputSchema: {
+        serial: z.string().optional().describe("Optional device serial."),
+        max_chars: z.number().int().min(1000).max(80000).optional().default(32000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "adb_ui_dump",
+        undefined,
+        () => adbUiDump({ serial: args.serial, maxChars: args.max_chars }),
+        (r) => `Dumped Android UI hierarchy (${r.nodeCount} node(s)${r.truncated ? ", truncated" : ""}).`,
+        (r) => ({ nodeCount: r.nodeCount, truncated: r.truncated })
+      )
+  );
+
+  // 43. http_request
+  server.registerTool(
+    "http_request",
+    {
+      title: "Local / Remote HTTP Request",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Performs an HTTP/HTTPS request directly from the local machine (including localhost/127.0.0.1 APIs) and returns status code, duration, headers, and response body.",
+      inputSchema: {
+        url: z.string().min(1).describe("Target HTTP or HTTPS URL."),
+        method: z
+          .enum(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"])
+          .optional()
+          .default("GET"),
+        headers: z.record(z.string()).optional().describe("Optional HTTP request headers."),
+        body: z.string().optional().describe("Optional raw request body string (e.g. JSON)."),
+        timeout_ms: z.number().int().min(500).max(60000).optional().default(15000),
+        max_body_chars: z.number().int().min(200).max(100000).optional().default(24000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "http_request",
+        undefined,
+        () =>
+          performHttpRequest({
+            url: args.url,
+            method: args.method,
+            headers: args.headers,
+            body: args.body,
+            timeoutMs: args.timeout_ms,
+            maxBodyChars: args.max_body_chars
+          }),
+        (r) => `HTTP ${r.method} ${r.url} -> ${r.status} ${r.statusText} (${r.durationMs}ms).`,
+        (r) => ({ method: r.method, status: r.status, durationMs: r.durationMs })
+      )
+  );
+
+  // 44. net_list_ports
+  server.registerTool(
+    "net_list_ports",
+    {
+      title: "List Listening TCP Ports",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists local TCP listening ports along with their owning PID and process name on Windows, optionally filtered by port number or process name.",
+      inputSchema: {
+        port: z.number().int().min(1).max(65535).optional().describe("Optional exact port filter."),
+        process_filter: z.string().optional().describe("Optional case-insensitive process name substring."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "net_list_ports",
+        undefined,
+        () => listListeningPorts({ port: args.port, processFilter: args.process_filter }),
+        (r) => `Found ${r.count} listening TCP port(s).`,
+        (r) => ({ count: r.count })
+      )
+  );
+
+  // 45. sys_kill_port
+  server.registerTool(
+    "sys_kill_port",
+    {
+      title: "Kill Process Listening on Port",
+      annotations: EXEC_ANNOTATIONS,
+      description:
+        "Finds and terminates the local Windows process(es) listening on a specific TCP port (e.g. to clear EADDRINUSE on dev servers). Automatically protects system PIDs and the MCP bridge itself.",
+      inputSchema: {
+        port: z.number().int().min(1).max(65535).describe("Target TCP port to free."),
+        force: z.boolean().optional().default(true).describe("Force kill process tree (/F /T). Default true."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "sys_kill_port",
+        undefined,
+        () => killProcessByPort({ port: args.port, force: args.force }),
+        (r) =>
+          r.killedPids.length > 0
+            ? `Freed port ${r.port} (terminated PID(s): ${r.killedPids.join(", ")}).`
+            : r.details,
+        (r) => ({ port: r.port, killedCount: r.killedPids.length })
       )
   );
 

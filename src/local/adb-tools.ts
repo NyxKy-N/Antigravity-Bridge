@@ -252,3 +252,127 @@ export async function adbCaptureScreen(
     base64Png: res.stdout.toString("base64")
   };
 }
+
+export async function adbShell(options: {
+  command: string;
+  serial?: string;
+  useRoot?: boolean;
+  timeoutSeconds?: number;
+  maxChars?: number;
+}): Promise<{
+  serial?: string;
+  command: string;
+  useRoot: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}> {
+  const rawCmd = options.command.trim();
+  if (!rawCmd) {
+    throw new Error("ADB shell command must not be empty.");
+  }
+  const useRoot = Boolean(options.useRoot);
+  const timeoutMs = Math.max(3, Math.min(180, Math.floor(options.timeoutSeconds ?? 30))) * 1000;
+  const maxChars = Math.max(500, Math.min(60_000, Math.floor(options.maxChars ?? 24_000)));
+
+  const shellArg = useRoot
+    ? `su -c '${rawCmd.replace(/'/g, `'\\''`)}'`
+    : rawCmd;
+
+  const res = await runAdbText(withSerial(options.serial, ["shell", shellArg]), timeoutMs);
+  return {
+    serial: options.serial,
+    command: rawCmd,
+    useRoot,
+    exitCode: res.code,
+    stdout: res.stdout.slice(-maxChars),
+    stderr: res.stderr.slice(-maxChars)
+  };
+}
+
+export async function adbPushPull(
+  options: {
+    direction: "push" | "pull";
+    localPath: string;
+    remotePath: string;
+    serial?: string;
+  },
+  allowedRoots: string[]
+): Promise<{
+  direction: "push" | "pull";
+  localPath: string;
+  remotePath: string;
+  serial?: string;
+  output: string;
+}> {
+  const remotePath = options.remotePath.trim();
+  if (!remotePath) {
+    throw new Error("remotePath must not be empty.");
+  }
+
+  let resolvedLocal: string;
+  let args: string[];
+  if (options.direction === "push") {
+    resolvedLocal = validateOptionalPath(options.localPath, allowedRoots);
+    if (!fs.existsSync(resolvedLocal)) {
+      throw new Error(`Local path not found: ${resolvedLocal}`);
+    }
+    args = ["push", resolvedLocal, remotePath];
+  } else {
+    resolvedLocal = validateWritablePath(options.localPath, allowedRoots);
+    fs.mkdirSync(path.dirname(resolvedLocal), { recursive: true });
+    args = ["pull", remotePath, resolvedLocal];
+  }
+
+  const res = await runAdbText(withSerial(options.serial, args), 120_000);
+  if (res.code !== 0) {
+    throw new Error(res.stderr.trim() || res.stdout.trim() || `adb ${options.direction} failed (exit ${res.code})`);
+  }
+  return {
+    direction: options.direction,
+    localPath: resolvedLocal,
+    remotePath,
+    serial: options.serial,
+    output: (res.stdout + "\n" + res.stderr).trim()
+  };
+}
+
+export async function adbUiDump(options: {
+  serial?: string;
+  maxChars?: number;
+}): Promise<{
+  serial?: string;
+  nodeCount: number;
+  truncated: boolean;
+  xml: string;
+}> {
+  const maxChars = Math.max(1000, Math.min(80_000, Math.floor(options.maxChars ?? 32_000)));
+  const remoteTmp = "/sdcard/ag_window_dump.xml";
+
+  const dumpRes = await runAdbText(
+    withSerial(options.serial, ["shell", "uiautomator", "dump", remoteTmp]),
+    20_000
+  );
+  if (dumpRes.code !== 0) {
+    throw new Error(dumpRes.stderr.trim() || dumpRes.stdout.trim() || `uiautomator dump failed (exit ${dumpRes.code})`);
+  }
+
+  const catRes = await runAdbText(withSerial(options.serial, ["exec-out", "cat", remoteTmp]), 15_000);
+  if (catRes.code !== 0 || !catRes.stdout.trim()) {
+    throw new Error(catRes.stderr.trim() || "Failed to read UI hierarchy XML from device.");
+  }
+
+  // Best-effort cleanup on device
+  void runAdbText(withSerial(options.serial, ["shell", "rm", "-f", remoteTmp]), 5_000).catch(() => {});
+
+  const fullXml = catRes.stdout.trim();
+  const nodeMatches = fullXml.match(/<node\b/g);
+  const nodeCount = nodeMatches ? nodeMatches.length : 0;
+  const truncated = fullXml.length > maxChars;
+  return {
+    serial: options.serial,
+    nodeCount,
+    truncated,
+    xml: truncated ? `${fullXml.slice(0, maxChars)}\n<!-- truncated -->` : fullXml
+  };
+}

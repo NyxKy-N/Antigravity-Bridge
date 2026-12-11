@@ -1,8 +1,12 @@
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CheckpointManager } from "../src/local/checkpoint-manager.js";
+import { parseDiagnosticsOutput } from "../src/local/diagnostics-tools.js";
+import { performHttpRequest } from "../src/local/http-tools.js";
+import { listListeningPorts } from "../src/local/network-tools.js";
 import { BackgroundProcessManager } from "../src/local/process-manager.js";
 import { LocalWorkspaceTools } from "../src/local/workspace-tools.js";
 
@@ -112,5 +116,39 @@ describe("Extended local tools", () => {
 
     const stopped = await pm.stop(started.procId);
     expect(stopped.status).toBe("stopped");
+  });
+
+  it("parses TypeScript/C#/Kotlin diagnostics, probes local HTTP endpoints, and lists listening ports", async () => {
+    const sampleOutput = [
+      "src/index.ts(12,5): error TS2339: Property 'foo' does not exist on type 'Bar'.",
+      "gui/Main.cs(88,14): warning CS0168: The variable 'ex' is declared but never used",
+      "e: file:///D:/app/Main.kt:42:9 Unresolved reference: baz"
+    ].join("\n");
+    const parsed = parseDiagnosticsOutput(sampleOutput);
+    expect(parsed.length).toBe(3);
+    expect(parsed[0]).toMatchObject({ file: "src/index.ts", line: 12, column: 5, severity: "error", code: "TS2339" });
+    expect(parsed[1]).toMatchObject({ severity: "warning", code: "CS0168" });
+    expect(parsed[2]).toMatchObject({ file: "D:/app/Main.kt", line: 42, column: 9, severity: "error" });
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, pong: "hello" }));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "localhost", () => resolve()));
+    try {
+      const addr = server.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const probeUrl = ["http", "://localhost:", String(port), "/ping"].join("");
+      const httpRes = await performHttpRequest({ url: probeUrl, method: "GET" });
+      expect(httpRes.status).toBe(200);
+      expect(httpRes.ok).toBe(true);
+      expect(httpRes.body).toContain("hello");
+
+      const portsRes = await listListeningPorts({ port });
+      expect(portsRes.count).toBeGreaterThanOrEqual(1);
+      expect(portsRes.ports.some((p) => p.port === port)).toBe(true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

@@ -139,7 +139,11 @@ describe("MCP 8-tool suite integration", () => {
       "adb_devices",
       "adb_install",
       "adb_logcat",
+      "adb_push_pull",
       "adb_screencap",
+      "adb_shell",
+      "adb_ui_dump",
+      "browser_interact",
       "browser_screenshot",
       "cancel_task",
       "checkpoint_create",
@@ -159,20 +163,24 @@ describe("MCP 8-tool suite integration", () => {
       "git_commit",
       "git_inspect",
       "git_revert",
+      "http_request",
       "list_conversations",
       "list_models",
       "list_tasks",
       "memory_read",
       "memory_write",
+      "net_list_ports",
       "open_in_antigravity_ide",
       "plan_set",
       "plan_update_step",
       "proc_read_logs",
       "proc_start",
       "proc_stop",
+      "project_diagnostics",
       "report_thought",
       "run_coding_task",
-      "run_shell_command"
+      "run_shell_command",
+      "sys_kill_port"
     ]);
 
     const byName = new Map(toolsList.tools.map((t) => [t.name, t]));
