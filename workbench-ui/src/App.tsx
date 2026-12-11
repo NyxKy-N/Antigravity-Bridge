@@ -11,8 +11,10 @@ import {
   Maximize2,
   Minimize2,
   Minus,
+  Palette,
   Radio,
   RefreshCw,
+  RotateCcw,
   Search,
   Shield,
   SlidersHorizontal,
@@ -48,6 +50,12 @@ import {
   subscribeHostMessages,
   type HostBridgeState
 } from "./utils/api";
+import {
+  ACCENT_PRESETS,
+  DEFAULT_ACCENT_HEX,
+  applyAccentTheme,
+  loadSavedAccent
+} from "./utils/theme";
 
 interface ToastItem {
   id: string;
@@ -246,12 +254,30 @@ export default function App() {
     loading: boolean;
   } | null>(null);
   const [procAutoPoll, setProcAutoPoll] = useState(true);
+  const [accentHex, setAccentHex] = useState<string>(() => loadSavedAccent());
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const procLogsRef = useRef<HTMLPreElement | null>(null);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
+
+  useEffect(() => {
+    applyAccentTheme(accentHex);
+  }, [accentHex]);
+
+  useEffect(() => {
+    if (!themeMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (themeMenuRef.current && !themeMenuRef.current.contains(e.target as Node)) {
+        setThemeMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    return () => window.removeEventListener("mousedown", onPointerDown);
+  }, [themeMenuOpen]);
 
   const notify = useCallback((msg: string, type: "ok" | "err" = "ok") => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -499,6 +525,10 @@ export default function App() {
         Boolean(target?.isContentEditable);
 
       if (e.key === "Escape") {
+        if (themeMenuOpen) {
+          setThemeMenuOpen(false);
+          return;
+        }
         if (confirmState.open) {
           setConfirmState((prev) => ({ ...prev, open: false }));
           return;
@@ -818,7 +848,7 @@ export default function App() {
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0 || !embedded) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, select, input, a, [role='button']")) return;
+    if (target?.closest("button, select, input, a, [role='button'], .ag-theme-popover")) return;
     if (e.detail >= 2) {
       postHostMessage("toggle_maximize");
     } else {
@@ -841,9 +871,10 @@ export default function App() {
             type="button"
             className={`ag-nav-pill ${activeTab === "stream" ? "active" : ""}`}
             onClick={() => setActiveTab("stream")}
+            title="实时活动流 (Ctrl+1)"
           >
             <Activity size={14} />
-            <span>实时活动流</span>
+            <span className="ag-nav-label">实时活动流</span>
             {totalStats.running > 0 && (
               <span className="ag-pill-badge busy">{totalStats.running}</span>
             )}
@@ -856,9 +887,10 @@ export default function App() {
               setActiveTab("changes");
               void refreshGit();
             }}
+            title="文件变更 (Ctrl+2)"
           >
             <FileDiff size={14} />
-            <span>文件变更</span>
+            <span className="ag-nav-label">文件变更</span>
             {(sessionFiles.length > 0 || gitState.files.length > 0) && (
               <span className="ag-pill-badge">
                 {sessionFiles.length || gitState.files.length}
@@ -870,9 +902,10 @@ export default function App() {
             type="button"
             className={`ag-nav-pill ${activeTab === "bridge" ? "active" : ""}`}
             onClick={() => setActiveTab("bridge")}
+            title="桥接与 OAuth (Ctrl+3)"
           >
             <Shield size={14} />
-            <span>桥接与 OAuth</span>
+            <span className="ag-nav-label">桥接与 OAuth</span>
           </button>
         </nav>
 
@@ -882,13 +915,13 @@ export default function App() {
             className={`ag-ro-pill ${readOnlyMode ? "active" : ""}`}
             title={
               readOnlyMode
-                ? "只读安全模式已开启（点击恢复完整写入权限）"
-                : "点击开启只读安全模式（拦截写入、删除与命令执行）"
+                ? "只读安全模式已开启（点击恢复完整写入权限，Ctrl+Shift+L）"
+                : "点击开启只读安全模式（拦截写入、删除与命令执行，Ctrl+Shift+L）"
             }
             onClick={() => void handleToggleReadOnly()}
           >
             {readOnlyMode ? <Lock size={12} /> : <Unlock size={12} />}
-            <span>{readOnlyMode ? "只读锁定" : "可写"}</span>
+            <span className="ag-ro-label">{readOnlyMode ? "只读" : "可写"}</span>
           </button>
 
           {sortedProcesses.length > 0 && (
@@ -899,10 +932,10 @@ export default function App() {
               onClick={() => void handleInspectProcess(sortedProcesses[0].procId)}
             >
               <Cpu size={13} className={runningProcesses.length > 0 ? "spin" : ""} />
-              <span>
+              <span className="ag-proc-label">
                 {runningProcesses.length > 0
                   ? `${runningProcesses.length} 进程`
-                  : `进程 (${sortedProcesses.length})`}
+                  : `${sortedProcesses.length}`}
               </span>
             </button>
           )}
@@ -935,6 +968,60 @@ export default function App() {
               </select>
             </div>
           )}
+
+          <div className="ag-theme-anchor" ref={themeMenuRef}>
+            <button
+              type="button"
+              className={`ag-win-tool-btn ag-theme-trigger ${themeMenuOpen ? "active" : ""}`}
+              title="纯黑主题 · 自定义主色"
+              onClick={() => setThemeMenuOpen((v) => !v)}
+            >
+              <Palette size={13} />
+              <span className="ag-theme-dot" />
+            </button>
+
+            {themeMenuOpen && (
+              <div className="ag-theme-popover" role="dialog" aria-label="主题主色设置">
+                <div className="ag-theme-popover-head">
+                  <span>纯黑主题 · 主色</span>
+                  <button
+                    type="button"
+                    className="ag-theme-reset-btn"
+                    title="恢复默认冰川蓝"
+                    onClick={() => setAccentHex(DEFAULT_ACCENT_HEX)}
+                  >
+                    <RotateCcw size={11} /> 重置
+                  </button>
+                </div>
+                <div className="ag-theme-swatches">
+                  {ACCENT_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      className={`ag-swatch-btn ${accentHex === preset.hex ? "active" : ""}`}
+                      title={preset.name}
+                      onClick={() => setAccentHex(preset.hex)}
+                    >
+                      <span className="ag-swatch-circle" style={{ background: preset.hex }} />
+                      <span className="ag-swatch-name">{preset.name}</span>
+                    </button>
+                  ))}
+                </div>
+                <label className="ag-theme-custom-row">
+                  <span>自定义颜色</span>
+                  <div className="ag-theme-color-input-wrap">
+                    <input
+                      type="color"
+                      value={accentHex}
+                      onChange={(e) => setAccentHex(e.target.value)}
+                      aria-label="选择自定义主色"
+                    />
+                    <span className="mono">{accentHex.toUpperCase()}</span>
+                  </div>
+                </label>
+              </div>
+            )}
+          </div>
 
           {embedded && (
             <div className="ag-win-controls">

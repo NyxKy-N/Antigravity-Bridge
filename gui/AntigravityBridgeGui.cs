@@ -739,14 +739,14 @@ namespace AntigravityBridgeGui
         private const string RunRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string RunValueName = "AntigravityBridgeGUI";
 
-        private static readonly Color BgRoot = Color.FromArgb(9, 12, 18);
-        private static readonly Color BgTitlebar = Color.FromArgb(11, 15, 22);
-        private static readonly Color BgHero = Color.FromArgb(16, 21, 30);
-        private static readonly Color BgCard = Color.FromArgb(18, 24, 34);
-        private static readonly Color BgInput = Color.FromArgb(10, 14, 20);
-        private static readonly Color BorderColor = Color.FromArgb(34, 42, 56);
-        private static readonly Color TextPrimary = Color.FromArgb(230, 237, 243);
-        private static readonly Color TextMuted = Color.FromArgb(139, 148, 158);
+        private static readonly Color BgRoot = Color.FromArgb(0, 0, 0);
+        private static readonly Color BgTitlebar = Color.FromArgb(6, 6, 8);
+        private static readonly Color BgHero = Color.FromArgb(11, 11, 14);
+        private static readonly Color BgCard = Color.FromArgb(14, 14, 18);
+        private static readonly Color BgInput = Color.FromArgb(8, 8, 10);
+        private static readonly Color BorderColor = Color.FromArgb(32, 32, 38);
+        private static readonly Color TextPrimary = Color.FromArgb(244, 244, 247);
+        private static readonly Color TextMuted = Color.FromArgb(142, 142, 154);
         private static readonly Color AccentGreen = Color.FromArgb(46, 160, 67);
         private static readonly Color AccentGreenText = Color.FromArgb(63, 185, 80);
         private static readonly Color AccentGreenMutedBg = Color.FromArgb(20, 41, 29);
