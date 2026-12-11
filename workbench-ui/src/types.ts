@@ -206,7 +206,13 @@ export function isReadExploreTool(tool: string): boolean {
     tool === "net_list_ports" ||
     tool === "desktop_list_windows" ||
     tool === "sys_hardware_info" ||
+    tool === "sys_list_processes" ||
+    tool === "env_inspect" ||
     tool === "apk_inspect" ||
+    tool === "jadx_decompile" ||
+    tool === "dex_search" ||
+    tool === "log_analyze" ||
+    tool === "fs_watch_changes" ||
     tool === "web_fetch_markdown" ||
     tool === "pkg_audit_outdated"
   );

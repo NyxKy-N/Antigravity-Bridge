@@ -161,6 +161,8 @@ describe("MCP 8-tool suite integration", () => {
       "desktop_input",
       "desktop_list_windows",
       "desktop_screenshot",
+      "dex_search",
+      "env_inspect",
       "file_hash",
       "fs_delete_file",
       "fs_edit_file",
@@ -170,6 +172,7 @@ describe("MCP 8-tool suite integration", () => {
       "fs_multi_edit",
       "fs_read_file",
       "fs_search",
+      "fs_watch_changes",
       "fs_write_file",
       "get_task_status",
       "git_branch",
@@ -179,9 +182,13 @@ describe("MCP 8-tool suite integration", () => {
       "git_revert",
       "git_stash",
       "http_request",
+      "image_inspect_resize",
+      "jadx_decompile",
+      "json_yaml_patch",
       "list_conversations",
       "list_models",
       "list_tasks",
+      "log_analyze",
       "memory_read",
       "memory_write",
       "net_list_ports",
@@ -198,6 +205,7 @@ describe("MCP 8-tool suite integration", () => {
       "run_shell_command",
       "sys_hardware_info",
       "sys_kill_port",
+      "sys_list_processes",
       "web_fetch_markdown"
     ]);
 

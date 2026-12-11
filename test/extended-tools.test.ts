@@ -7,10 +7,16 @@ import { afterEach, describe, expect, it } from "vitest";
 import { CheckpointManager } from "../src/local/checkpoint-manager.js";
 import { archiveManage, computeFileHash } from "../src/local/archive-tools.js";
 import { extractCodeOutline, findCodeReferences } from "../src/local/code-nav-tools.js";
+import { patchStructuredConfig } from "../src/local/config-patch-tools.js";
 import { parseDiagnosticsOutput } from "../src/local/diagnostics-tools.js";
 import { gitBranchManage, gitLogHistory, gitStashManage } from "../src/local/git-workflow-tools.js";
 import { performHttpRequest } from "../src/local/http-tools.js";
 import { listListeningPorts } from "../src/local/network-tools.js";
+import {
+  analyzeLogFile,
+  inspectEnvironmentAndToolchain,
+  watchDirectoryChanges
+} from "../src/local/ops-tools.js";
 import { BackgroundProcessManager } from "../src/local/process-manager.js";
 import { htmlToCleanMarkdown } from "../src/local/web-tools.js";
 import { LocalWorkspaceTools } from "../src/local/workspace-tools.js";
@@ -251,5 +257,53 @@ describe("Extended local tools", () => {
     const outDir = path.join(root, "unpacked");
     await archiveManage({ action: "extract", archivePath: zipPath, targetPath: outDir }, []);
     expect(fs.readFileSync(path.join(outDir, "module.prop"), "utf8")).toBe("id=demo\nversion=1.0\n");
+  });
+
+  it("patches JSON/properties configs, analyzes logs, inspects env safely, and watches file changes", async () => {
+    const root = makeTempDir("ag-ext-ops-");
+
+    // 1. json_yaml_patch
+    const jsonPath = path.join(root, "package.json");
+    fs.writeFileSync(jsonPath, JSON.stringify({ name: "demo", scripts: { test: "vitest" } }, null, 2) + "\n", "utf8");
+    patchStructuredConfig({ path: jsonPath, action: "set", keyPath: "scripts.build", valueJson: "\"tsc\"" }, []);
+    const got = patchStructuredConfig({ path: jsonPath, action: "get", keyPath: "scripts.build" }, []);
+    expect(got.value).toBe("tsc");
+
+    const propPath = path.join(root, "module.prop");
+    fs.writeFileSync(propPath, "id=demo\nversionCode=1\n", "utf8");
+    patchStructuredConfig({ path: propPath, action: "set", keyPath: "versionCode", valueJson: "2" }, []);
+    const gotProp = patchStructuredConfig({ path: propPath, action: "get", keyPath: "versionCode" }, []);
+    expect(gotProp.value).toBe("2");
+
+    // 2. log_analyze
+    const logPath = path.join(root, "app.log");
+    fs.writeFileSync(
+      logPath,
+      [
+        "2026-12-11T10:00:01Z INFO boot",
+        "2026-12-11T10:00:02Z ERROR timeout on port 3847",
+        "2026-12-11T10:00:03Z WARN retrying",
+        "2026-12-11T10:00:04Z ERROR timeout on port 3848"
+      ].join("\n"),
+      "utf8"
+    );
+    const analysis = analyzeLogFile({ path: logPath, contextLines: 1 }, []);
+    expect(analysis.errorLines).toBe(2);
+    expect(analysis.warnLines).toBe(1);
+    expect(analysis.topSignatures[0].count).toBe(2);
+
+    // 3. env_inspect (without spawning external toolchain checks for speed)
+    const envRes = await inspectEnvironmentAndToolchain({ checkToolchain: false });
+    expect(envRes.nodeVersion).toBe(process.version);
+    expect(envRes.pathEntries.length).toBeGreaterThan(0);
+
+    // 4. fs_watch_changes
+    const watchPromise = watchDirectoryChanges({ workingDir: root, durationSeconds: 2, maxEvents: 10 }, []);
+    setTimeout(() => {
+      fs.writeFileSync(path.join(root, "watched-new.txt"), "hello\n", "utf8");
+    }, 250);
+    const watchRes = await watchPromise;
+    expect(watchRes.eventCount).toBeGreaterThanOrEqual(1);
+    expect(watchRes.events.some((e) => e.path.includes("watched-new.txt"))).toBe(true);
   });
 });

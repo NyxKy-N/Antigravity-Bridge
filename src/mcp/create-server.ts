@@ -23,15 +23,24 @@ import {
   writeWindowsClipboard
 } from "../local/clipboard-tools.js";
 import { extractCodeOutline, findCodeReferences } from "../local/code-nav-tools.js";
+import { patchStructuredConfig } from "../local/config-patch-tools.js";
 import { querySqliteDatabase } from "../local/db-tools.js";
 import { captureDesktopScreenshot, listDesktopWindows, sendDesktopInput } from "../local/desktop-tools.js";
 import { runCodeFormat, runPkgAuditOutdated } from "../local/dev-quality-tools.js";
 import { runProjectDiagnostics } from "../local/diagnostics-tools.js";
 import { gitBranchManage, gitLogHistory, gitStashManage } from "../local/git-workflow-tools.js";
 import { performHttpRequest } from "../local/http-tools.js";
+import { inspectOrTransformImage } from "../local/image-tools.js";
 import { ProjectMemoryStore } from "../local/memory-store.js";
 import { killProcessByPort, listListeningPorts } from "../local/network-tools.js";
+import {
+  analyzeLogFile,
+  inspectEnvironmentAndToolchain,
+  listSystemProcesses,
+  watchDirectoryChanges
+} from "../local/ops-tools.js";
 import { BackgroundProcessManager } from "../local/process-manager.js";
+import { jadxDecompileClass, searchApkDexStrings } from "../local/reverse-tools.js";
 import { getSystemHardwareInfo, inspectApkFile } from "../local/system-inspect-tools.js";
 import { fetchWebAsMarkdown } from "../local/web-tools.js";
 import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
@@ -2657,6 +2666,284 @@ export function createAntigravityMcpServer(
       )
   );
 
+  // 64. image_inspect_resize
+  server.registerTool(
+    "image_inspect_resize",
+    {
+      title: "Inspect, Resize, Crop & Generate App Icons",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Inspects local image dimensions/format/alpha, resizes or crops PNG/JPG/BMP images, or generates multi-resolution Windows .ico and Android mipmap-* launcher icons directly from a source image.",
+      inputSchema: {
+        action: z.enum(["inspect", "resize", "crop", "to_ico", "to_android_mipmaps"]),
+        input_path: z.string().min(1).describe("Absolute path to the source image."),
+        output_path: z
+          .string()
+          .optional()
+          .describe("Target file path (or target res/ directory for to_android_mipmaps)."),
+        width: z.number().int().min(1).max(8192).optional(),
+        height: z.number().int().min(1).max(8192).optional(),
+        crop_x: z.number().int().min(0).optional(),
+        crop_y: z.number().int().min(0).optional(),
+        format: z.enum(["png", "jpg", "bmp"]).optional().default("png"),
+        ico_sizes: z.array(z.number().int().min(16).max(256)).optional(),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "image_inspect_resize",
+        undefined,
+        () =>
+          inspectOrTransformImage(
+            {
+              action: args.action,
+              inputPath: args.input_path,
+              outputPath: args.output_path,
+              width: args.width,
+              height: args.height,
+              cropX: args.crop_x,
+              cropY: args.crop_y,
+              format: args.format,
+              icoSizes: args.ico_sizes
+            },
+            deps.config.allowedRoots
+          ),
+        () => `Completed image_inspect_resize (${args.action}) on ${args.input_path}.`,
+        () => ({ action: args.action })
+      )
+  );
+
+  // 65. json_yaml_patch
+  server.registerTool(
+    "json_yaml_patch",
+    {
+      title: "Structured Config Patch & Validator",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Safely reads, sets, deletes, or validates keys inside JSON and key=value (.properties/.env/.prop/.ini) configuration files by dot-separated key_path while preserving indentation and line endings.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the config file."),
+        action: z.enum(["get", "set", "delete", "validate"]),
+        key_path: z.string().optional().describe("Dot-separated key path (e.g. 'scripts.build' or 'compilerOptions.strict')."),
+        value_json: z
+          .string()
+          .optional()
+          .describe("JSON-encoded value for action='set' (e.g. '\"1.2.0\"', 'true', '{\"a\":1}')."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "json_yaml_patch",
+        undefined,
+        () =>
+          patchStructuredConfig(
+            {
+              path: args.path,
+              action: args.action,
+              keyPath: args.key_path,
+              valueJson: args.value_json
+            },
+            deps.config.allowedRoots
+          ),
+        () => `json_yaml_patch(${args.action}) completed on ${args.path}.`,
+        () => ({ action: args.action, keyPath: args.key_path })
+      )
+  );
+
+  // 66. jadx_decompile
+  server.registerTool(
+    "jadx_decompile",
+    {
+      title: "Decompile Single APK Class via JADX",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Decompiles a single Java/Kotlin class from an Android APK/DEX file using local jadx CLI without unpacking the entire APK.",
+      inputSchema: {
+        apk_path: z.string().min(1).describe("Absolute path to the .apk or .dex file."),
+        class_name: z.string().min(1).describe("Fully qualified class name (e.g. com.netease.cloudmusic.activity.MainActivity)."),
+        max_chars: z.number().int().min(1000).max(100000).optional().default(36000),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "jadx_decompile",
+        undefined,
+        () =>
+          jadxDecompileClass(
+            {
+              apkPath: args.apk_path,
+              className: args.class_name,
+              maxChars: args.max_chars
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Decompiled ${r.className} (${r.source.length} chars${r.truncated ? ", truncated" : ""}).`,
+        (r) => ({ className: r.className, truncated: r.truncated })
+      )
+  );
+
+  // 67. dex_search
+  server.registerTool(
+    "dex_search",
+    {
+      title: "Search Strings & Symbols Inside APK DEX",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Searches ASCII class descriptors, method names, and string literals across all classes*.dex entries inside an Android .apk file without requiring jadx.",
+      inputSchema: {
+        apk_path: z.string().min(1).describe("Absolute path to the .apk file."),
+        query: z.string().min(1).describe("Case-insensitive substring to search across DEX files."),
+        max_results: z.number().int().min(1).max(200).optional().default(60),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "dex_search",
+        undefined,
+        () =>
+          searchApkDexStrings(
+            {
+              apkPath: args.apk_path,
+              query: args.query,
+              maxResults: args.max_results
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Found ${r.matchCount} DEX match(es) for '${r.query}' across ${r.dexCount} DEX file(s).`,
+        (r) => ({ dexCount: r.dexCount, matchCount: r.matchCount })
+      )
+  );
+
+  // 68. sys_list_processes
+  server.registerTool(
+    "sys_list_processes",
+    {
+      title: "List Top Windows Processes",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists running Windows processes sorted by memory or CPU usage with PID, name, working set MB, CPU seconds, and window title.",
+      inputSchema: {
+        sort_by: z.enum(["memory", "cpu"]).optional().default("memory"),
+        limit: z.number().int().min(1).max(100).optional().default(25),
+        filter: z.string().optional().describe("Optional case-insensitive process name or window title filter."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "sys_list_processes",
+        undefined,
+        () =>
+          listSystemProcesses({
+            sortBy: args.sort_by,
+            limit: args.limit,
+            filter: args.filter
+          }),
+        (r) => `Listed top ${r.count} process(es) sorted by ${r.sortBy}.`,
+        (r) => ({ count: r.count, sortBy: r.sortBy })
+      )
+  );
+
+  // 69. env_inspect
+  server.registerTool(
+    "env_inspect",
+    {
+      title: "Inspect Environment & Dev Toolchain",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Safely inspects local environment variables (auto-redacting secrets/tokens/keys), PATH entries, and installed dev toolchain versions (node, pnpm, git, python, adb, java, dotnet).",
+      inputSchema: {
+        filter: z.string().optional().describe("Optional case-insensitive filter for environment variable names."),
+        check_toolchain: z.boolean().optional().default(true),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "env_inspect",
+        undefined,
+        () =>
+          inspectEnvironmentAndToolchain({
+            filter: args.filter,
+            checkToolchain: args.check_toolchain
+          }),
+        (r) => `Inspected ${r.envCount} environment variable(s) and toolchain versions.`,
+        (r) => ({ envCount: r.envCount })
+      )
+  );
+
+  // 70. log_analyze
+  server.registerTool(
+    "log_analyze",
+    {
+      title: "Analyze Large Log Files",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Scans large local log files (up to trailing 10MB), counts error/warning lines, deduplicates recurring error signatures by frequency, and returns matching lines with surrounding context.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the log file."),
+        pattern: z.string().optional().describe("Optional regex filter (defaults to common error/exception/fatal keywords)."),
+        context_lines: z.number().int().min(0).max(10).optional().default(2),
+        max_matches: z.number().int().min(1).max(100).optional().default(30),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "log_analyze",
+        undefined,
+        () =>
+          analyzeLogFile(
+            {
+              path: args.path,
+              pattern: args.pattern,
+              contextLines: args.context_lines,
+              maxMatches: args.max_matches
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Analyzed ${r.totalLines} lines (${r.errorLines} errors, ${r.warnLines} warnings, ${r.topSignatures.length} unique signatures).`,
+        (r) => ({ totalLines: r.totalLines, errorLines: r.errorLines, warnLines: r.warnLines })
+      )
+  );
+
+  // 71. fs_watch_changes
+  server.registerTool(
+    "fs_watch_changes",
+    {
+      title: "Watch Workspace File Changes",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Watches a directory recursively for a short window (1-30s) and returns all created, modified, or deleted file paths (skipping .git/node_modules/dist).",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the directory to watch."),
+        duration_seconds: z.number().int().min(1).max(30).optional().default(5),
+        max_events: z.number().int().min(10).max(300).optional().default(100),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "fs_watch_changes",
+        args.working_dir,
+        () =>
+          watchDirectoryChanges(
+            {
+              workingDir: args.working_dir,
+              durationSeconds: args.duration_seconds,
+              maxEvents: args.max_events
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Observed ${r.eventCount} file change event(s) in ${r.durationSeconds}s.`,
+        (r) => ({ eventCount: r.eventCount, durationSeconds: r.durationSeconds })
+      )
+  );
+
   return server;
 }
 
@@ -2670,11 +2957,21 @@ export interface RegisteredToolCatalogItem {
 }
 
 function inferToolCategory(name: string): string {
-  if (name.startsWith("fs_") || name.startsWith("code_") || name === "archive_extract" || name === "file_hash") {
+  if (
+    name.startsWith("fs_") ||
+    name.startsWith("code_") ||
+    name === "archive_extract" ||
+    name === "file_hash" ||
+    name === "json_yaml_patch" ||
+    name === "log_analyze" ||
+    name === "image_inspect_resize"
+  ) {
     return "文件与代码";
   }
   if (name.startsWith("git_")) return "Git 版本控制";
-  if (name.startsWith("adb_") || name === "apk_inspect") return "Android & ADB";
+  if (name.startsWith("adb_") || name === "apk_inspect" || name === "jadx_decompile" || name === "dex_search") {
+    return "Android & ADB";
+  }
   if (name.startsWith("browser_") || name.startsWith("desktop_")) return "浏览器与桌面视觉";
   if (
     name.startsWith("plan_") ||
