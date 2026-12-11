@@ -8,7 +8,11 @@ import {
   GitBranch,
   RefreshCw,
   RotateCcw,
-  CheckCheck
+  CheckCheck,
+  Plus,
+  Minus,
+  Upload,
+  Sparkles
 } from "lucide-react";
 import { api } from "../utils/api";
 import {
@@ -51,6 +55,7 @@ export function ChangesView({
   const [loadingGitDiff, setLoadingGitDiff] = useState<Record<string, boolean>>({});
   const [commitMsg, setCommitMsg] = useState("");
   const [committing, setCommitting] = useState(false);
+  const [pushing, setPushing] = useState(false);
 
   const toggleGitDiff = async (relFile: string) => {
     if (expandedGit[relFile] !== undefined) {
@@ -85,6 +90,51 @@ export function ChangesView({
     } catch (err) {
       onNotify(err instanceof Error ? err.message : "暂存失败", "err");
     }
+  };
+
+  const handleToggleStageFile = async (relFile: string, currentlyStaged: boolean) => {
+    try {
+      await api("/api/workbench/git/stage", {
+        method: "POST",
+        body: JSON.stringify({ dir: workspace, file: relFile, unstage: currentlyStaged })
+      });
+      onNotify(currentlyStaged ? `已取消暂存 ${baseName(relFile)}` : `已暂存 ${baseName(relFile)}`);
+      onRefreshGit();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "切换暂存状态失败", "err");
+    }
+  };
+
+  const handlePush = async () => {
+    setPushing(true);
+    try {
+      await api("/api/workbench/git/push", {
+        method: "POST",
+        body: JSON.stringify({ dir: workspace })
+      });
+      onNotify("已推送到远程仓库");
+      onRefreshGit();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : "推送失败", "err");
+    } finally {
+      setPushing(false);
+    }
+  };
+
+  const handleDraftCommitMsg = () => {
+    const targetFiles =
+      sessionFiles.length > 0
+        ? sessionFiles.map((f) => f.fileName)
+        : gitState.files.map((f) => baseName(f.path));
+    if (targetFiles.length === 0) return;
+    const unique = Array.from(new Set(targetFiles));
+    const hasNew = sessionFiles.some((f) => f.isNewFile) || gitState.files.some((f) => f.untracked);
+    const prefix = hasNew ? "feat" : "chore";
+    const summary =
+      unique.length <= 3
+        ? unique.join(", ")
+        : `${unique.slice(0, 3).join(", ")} 等 ${unique.length} 个文件`;
+    setCommitMsg(`${prefix}: update ${summary}`);
   };
 
   const handleRevert = (relFile: string, untracked: boolean) => {
@@ -242,6 +292,17 @@ export function ChangesView({
                 <CheckCheck size={13} /> 全部暂存
               </button>
             )}
+            {gitState.isGitRepo && (
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => void handlePush()}
+                disabled={pushing}
+                title="执行 git push 推送当前分支到远程"
+              >
+                <Upload size={13} /> {pushing ? "推送中..." : "推送"}
+              </button>
+            )}
             <button type="button" className="btn-ghost" onClick={onRefreshGit} disabled={gitLoading}>
               <RefreshCw size={13} className={gitLoading ? "spin" : ""} /> 刷新
             </button>
@@ -286,6 +347,17 @@ export function ChangesView({
                       <button
                         type="button"
                         className="ag-icon-btn"
+                        title={f.staged ? "取消暂存此文件" : "暂存此文件"}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleStageFile(f.path, Boolean(f.staged));
+                        }}
+                      >
+                        {f.staged ? <Minus size={13} /> : <Plus size={13} />}
+                      </button>
+                      <button
+                        type="button"
+                        className="ag-icon-btn"
                         title={f.untracked ? "删除文件" : "还原修改"}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -313,6 +385,14 @@ export function ChangesView({
             </div>
 
             <div className="ag-commit-bar">
+              <button
+                type="button"
+                className="btn-ghost"
+                title="根据变更文件自动草拟提交信息"
+                onClick={handleDraftCommitMsg}
+              >
+                <Sparkles size={13} /> 草拟
+              </button>
               <input
                 type="text"
                 className="ag-commit-input"

@@ -17,7 +17,8 @@ import {
   Loader2,
   Sparkles,
   Square,
-  FileText
+  FileText,
+  Undo2
 } from "lucide-react";
 import {
   baseName,
@@ -45,6 +46,7 @@ interface ActivityItemProps {
   onInspectProcess: (procId: string) => void;
   onStopProcess: (procId: string) => void;
   onCopyDiff: (diffText: string) => void;
+  onRevertFile?: (filePath: string) => void;
 }
 
 export function ActivityItem({
@@ -56,7 +58,8 @@ export function ActivityItem({
   onRestoreCheckpoint,
   onInspectProcess,
   onStopProcess,
-  onCopyDiff
+  onCopyDiff,
+  onRevertFile
 }: ActivityItemProps) {
   const isThoughtOnly = event.tool === "report_thought";
   const isEdit = isEditTool(event.tool);
@@ -209,6 +212,20 @@ export function ActivityItem({
                 onClick={handleCopyDiff}
               >
                 {copied ? <Check size={13} className="icon-ok" /> : <Copy size={13} />}
+              </button>
+            )}
+
+            {event.filePath && onRevertFile && event.status === "success" && !isMove && !isDelete && (
+              <button
+                type="button"
+                className="ag-icon-btn danger-hover"
+                title="撤销此文件改动（Git Revert）"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRevertFile(event.filePath!);
+                }}
+              >
+                <Undo2 size={13} />
               </button>
             )}
 

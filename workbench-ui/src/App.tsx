@@ -7,16 +7,19 @@ import {
   Cpu,
   FileDiff,
   FolderOpen,
+  Lock,
   Maximize2,
   Minimize2,
   Minus,
   Radio,
   RefreshCw,
+  Search,
   Shield,
   SlidersHorizontal,
   Sparkles,
   Square,
   Trash2,
+  Unlock,
   X
 } from "lucide-react";
 import { ActivityItem, ExploreGroup, type ExpandSignal } from "./components/ActivityCard";
@@ -25,6 +28,7 @@ import { ChangesView } from "./components/ChangesView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import {
   baseName,
+  formatTimeShort,
   isCommandTool,
   isEditTool,
   isReadExploreTool,
@@ -61,44 +65,146 @@ interface ConfirmState {
 }
 
 type TimelineBlock =
+  | {
+      kind: "turn_divider";
+      key: string;
+      turnIndex: number;
+      timestamp: string;
+      added: number;
+      removed: number;
+      stepCount: number;
+    }
   | { kind: "single"; key: string; event: WorkbenchToolEvent }
   | { kind: "explore"; key: string; events: WorkbenchToolEvent[] };
 
-function groupEventsIntoTimeline(events: WorkbenchToolEvent[], filter: StreamFilter): TimelineBlock[] {
-  const filtered = events.filter((e) => {
-    if (filter === "all") return true;
-    if (filter === "edits") return isEditTool(e.tool);
-    if (filter === "commands") return isCommandTool(e.tool);
-    if (filter === "thoughts") return e.tool === "report_thought" || Boolean(e.thought);
-    return true;
-  });
+const IDLE_NEW_TURN_MS = 90_000;
 
-  if (filter !== "all") {
-    return filtered.map((e) => ({ kind: "single", key: e.id, event: e }));
+function matchesWorkspace(e: WorkbenchToolEvent, workspace: string): boolean {
+  const wsLower = workspace.trim().toLowerCase();
+  if (!wsLower) return true;
+  if (e.workingDir) {
+    return e.workingDir.trim().toLowerCase() === wsLower;
   }
+  if (e.filePath) {
+    const fpLower = e.filePath.trim().toLowerCase();
+    return (
+      fpLower === wsLower ||
+      fpLower.startsWith(`${wsLower}\\`) ||
+      fpLower.startsWith(`${wsLower}/`)
+    );
+  }
+  return true;
+}
 
-  const blocks: TimelineBlock[] = [];
-  let exploreBuf: WorkbenchToolEvent[] = [];
+function splitIntoTurns(events: WorkbenchToolEvent[]): WorkbenchToolEvent[][] {
+  if (events.length === 0) return [];
+  const turns: WorkbenchToolEvent[][] = [];
+  let current: WorkbenchToolEvent[] = [events[0]];
 
-  const flushExplore = () => {
-    if (exploreBuf.length === 0) return;
-    blocks.push({
-      kind: "explore",
-      key: `exp_${exploreBuf[0].id}`,
-      events: exploreBuf
-    });
-    exploreBuf = [];
-  };
+  for (let i = 1; i < events.length; i++) {
+    const prev = events[i - 1];
+    const curr = events[i];
+    const prevTime = Date.parse(prev.timestamp);
+    const currTime = Date.parse(curr.timestamp);
+    const gapMs = !Number.isNaN(prevTime) && !Number.isNaN(currTime) ? currTime - prevTime : 0;
+    const prevFinished = prev.status !== "running";
+    const isFreshTurnStart =
+      curr.tool === "report_thought" || (prevFinished && gapMs >= IDLE_NEW_TURN_MS);
 
-  for (const evt of filtered) {
-    if (isReadExploreTool(evt.tool) && evt.status !== "error" && !evt.thought) {
-      exploreBuf.push(evt);
+    if (isFreshTurnStart) {
+      turns.push(current);
+      current = [curr];
     } else {
-      flushExplore();
-      blocks.push({ kind: "single", key: evt.id, event: evt });
+      current.push(curr);
     }
   }
-  flushExplore();
+  turns.push(current);
+  return turns;
+}
+
+function matchesQuery(e: WorkbenchToolEvent, queryLower: string): boolean {
+  if (!queryLower) return true;
+  if (e.tool.toLowerCase().includes(queryLower)) return true;
+  if (e.summary && e.summary.toLowerCase().includes(queryLower)) return true;
+  if (e.filePath && e.filePath.toLowerCase().includes(queryLower)) return true;
+  if (e.thought && e.thought.toLowerCase().includes(queryLower)) return true;
+  if (e.error && e.error.toLowerCase().includes(queryLower)) return true;
+  const cmd = e.argsPreview?.command;
+  if (typeof cmd === "string" && cmd.toLowerCase().includes(queryLower)) return true;
+  return false;
+}
+
+function groupEventsIntoTimeline(
+  events: WorkbenchToolEvent[],
+  filter: StreamFilter,
+  searchQuery: string
+): TimelineBlock[] {
+  const qLower = searchQuery.trim().toLowerCase();
+  const turns = splitIntoTurns(events);
+  const showDividers = turns.length > 1;
+  const blocks: TimelineBlock[] = [];
+
+  turns.forEach((turnEvents, tIdx) => {
+    const filtered = turnEvents.filter((e) => {
+      if (!matchesQuery(e, qLower)) return false;
+      if (filter === "all") return true;
+      if (filter === "edits") return isEditTool(e.tool);
+      if (filter === "commands") return isCommandTool(e.tool);
+      if (filter === "thoughts") return e.tool === "report_thought" || Boolean(e.thought);
+      return true;
+    });
+
+    if (filtered.length === 0) return;
+
+    if (showDividers) {
+      let added = 0;
+      let removed = 0;
+      for (const e of turnEvents) {
+        if (isEditTool(e.tool) && e.status === "success" && e.diff) {
+          added += e.diff.addedLines;
+          removed += e.diff.removedLines;
+        }
+      }
+      blocks.push({
+        kind: "turn_divider",
+        key: `turn_${tIdx}_${filtered[0].id}`,
+        turnIndex: tIdx + 1,
+        timestamp: turnEvents[0].timestamp,
+        added,
+        removed,
+        stepCount: turnEvents.length
+      });
+    }
+
+    if (filter !== "all" || qLower) {
+      for (const e of filtered) {
+        blocks.push({ kind: "single", key: e.id, event: e });
+      }
+      return;
+    }
+
+    let exploreBuf: WorkbenchToolEvent[] = [];
+    const flushExplore = () => {
+      if (exploreBuf.length === 0) return;
+      blocks.push({
+        kind: "explore",
+        key: `exp_${exploreBuf[0].id}`,
+        events: exploreBuf
+      });
+      exploreBuf = [];
+    };
+
+    for (const evt of filtered) {
+      if (isReadExploreTool(evt.tool) && evt.status !== "error" && !evt.thought) {
+        exploreBuf.push(evt);
+      } else {
+        flushExplore();
+        blocks.push({ kind: "single", key: evt.id, event: evt });
+      }
+    }
+    flushExplore();
+  });
+
   return blocks;
 }
 
@@ -106,6 +212,9 @@ export default function App() {
   const embedded = isEmbeddedWebView();
   const [activeTab, setActiveTab] = useState<MainTab>("stream");
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
+  const [scopeToWorkspace, setScopeToWorkspace] = useState(true);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [readOnlyMode, setReadOnlyMode] = useState(false);
   const [workspace, setWorkspace] = useState("");
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [events, setEvents] = useState<WorkbenchToolEvent[]>([]);
@@ -136,8 +245,11 @@ export default function App() {
     logs: string;
     loading: boolean;
   } | null>(null);
+  const [procAutoPoll, setProcAutoPoll] = useState(true);
 
   const feedRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const procLogsRef = useRef<HTMLPreElement | null>(null);
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
 
@@ -206,12 +318,14 @@ export default function App() {
         recentWorkspaces: string[];
         events: WorkbenchToolEvent[];
         processes?: ManagedProcessInfo[];
+        readOnlyMode?: boolean;
       }>("/api/workbench/state");
       if (data.csrfToken) setCsrfToken(data.csrfToken);
       setWorkspace(data.currentWorkspace || "");
       setRecentWorkspaces(Array.isArray(data.recentWorkspaces) ? data.recentWorkspaces : []);
       setEvents(Array.isArray(data.events) ? data.events : []);
       if (Array.isArray(data.processes)) setProcesses(data.processes);
+      if (typeof data.readOnlyMode === "boolean") setReadOnlyMode(data.readOnlyMode);
       if (data.currentWorkspace) {
         void refreshGit(data.currentWorkspace);
       }
@@ -267,6 +381,7 @@ export default function App() {
             event?: WorkbenchToolEvent;
             workspace?: string;
             recentWorkspaces?: string[];
+            readOnlyMode?: boolean;
           };
           if (
             (data.type === "tool_start" ||
@@ -281,12 +396,32 @@ export default function App() {
             ) {
               void refreshProcesses();
             }
+            // Send Windows tray notification when a long-running or failed tool finishes while app is in background
+            if (
+              data.type === "tool_end" &&
+              embedded &&
+              (document.hidden || !document.hasFocus()) &&
+              (data.event.status === "error" || (data.event.durationMs ?? 0) >= 5000)
+            ) {
+              const isError = data.event.status === "error";
+              postHostMessage("notify_tray", {
+                title: isError
+                  ? `Antigravity 执行失败 · ${data.event.tool}`
+                  : `Antigravity 任务完成 · ${data.event.tool}`,
+                message: isError
+                  ? (data.event.error || data.event.summary || "工具调用返回错误").slice(0, 140)
+                  : `${data.event.summary || data.event.tool}（耗时 ${Math.round((data.event.durationMs ?? 0) / 1000)}s）`.slice(0, 140),
+                isError
+              });
+            }
           } else if (data.type === "workspace_changed" && data.workspace) {
             setWorkspace(data.workspace);
             if (Array.isArray(data.recentWorkspaces)) {
               setRecentWorkspaces(data.recentWorkspaces);
             }
             void refreshGit(data.workspace);
+          } else if (data.type === "read_only_changed" && typeof data.readOnlyMode === "boolean") {
+            setReadOnlyMode(data.readOnlyMode);
           } else if (data.type === "file_changed") {
             void refreshGit();
           }
@@ -302,7 +437,7 @@ export default function App() {
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       es?.close();
     };
-  }, [refreshGit, refreshProcesses]);
+  }, [refreshGit, refreshProcesses, embedded]);
 
   // Auto-follow bottom of stream when active
   useEffect(() => {
@@ -313,6 +448,117 @@ export default function App() {
       });
     }
   }, [events, activeTab, autoFollow]);
+
+  // Auto-poll background process logs every 1.5s while modal is open
+  useEffect(() => {
+    const activeProcId = procModal?.procId;
+    if (!activeProcId || !procAutoPoll) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api<{ info: ManagedProcessInfo; logs: string }>(
+          `/api/workbench/processes/${encodeURIComponent(activeProcId)}/logs?tail=200`
+        );
+        if (cancelled) return;
+        setProcModal((prev) =>
+          prev && prev.procId === activeProcId
+            ? { ...prev, info: res.info, logs: res.logs || "(暂无输出)", loading: false }
+            : prev
+        );
+        if (res.info.status !== "running") {
+          void refreshProcesses();
+        }
+      } catch {
+        // ignore transient poll failures
+      }
+    };
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [procModal?.procId, procAutoPoll, refreshProcesses]);
+
+  // Auto-scroll process logs to bottom when auto-poll is enabled
+  useEffect(() => {
+    if (procModal && procAutoPoll && procLogsRef.current) {
+      procLogsRef.current.scrollTop = procLogsRef.current.scrollHeight;
+    }
+  }, [procModal?.logs, procAutoPoll]);
+
+  // Desktop keyboard shortcuts: Ctrl+1/2/3 tabs, Ctrl+K or / search, Ctrl+Shift+L read-only, Esc close modals
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement ||
+        Boolean(target?.isContentEditable);
+
+      if (e.key === "Escape") {
+        if (confirmState.open) {
+          setConfirmState((prev) => ({ ...prev, open: false }));
+          return;
+        }
+        if (lightbox) {
+          setLightbox(null);
+          return;
+        }
+        if (procModal) {
+          setProcModal(null);
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey) {
+        if (e.key === "1") {
+          e.preventDefault();
+          setActiveTab("stream");
+          return;
+        }
+        if (e.key === "2") {
+          e.preventDefault();
+          setActiveTab("changes");
+          void refreshGit();
+          return;
+        }
+        if (e.key === "3") {
+          e.preventDefault();
+          setActiveTab("bridge");
+          return;
+        }
+        if (e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          setActiveTab("stream");
+          window.setTimeout(() => {
+            searchInputRef.current?.focus();
+            searchInputRef.current?.select();
+          }, 0);
+          return;
+        }
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        void handleToggleReadOnly();
+        return;
+      }
+
+      if (e.key === "/" && !isTyping && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setActiveTab("stream");
+        window.setTimeout(() => {
+          searchInputRef.current?.focus();
+        }, 0);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmState.open, lightbox, procModal, refreshGit, readOnlyMode]);
 
   const handleFeedScroll = () => {
     const el = feedRef.current;
@@ -347,6 +593,24 @@ export default function App() {
     }
   };
 
+  const handleToggleReadOnly = async () => {
+    const next = !readOnlyMode;
+    try {
+      const res = await api<{ ok: boolean; readOnlyMode: boolean }>("/api/workbench/read-only", {
+        method: "POST",
+        body: JSON.stringify({ enabled: next })
+      });
+      setReadOnlyMode(res.readOnlyMode);
+      notify(
+        res.readOnlyMode
+          ? "已开启只读安全模式（写入、删除与命令执行将被拦截）"
+          : "已关闭只读安全模式，恢复完整工具权限"
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "切换只读模式失败", "err");
+    }
+  };
+
   const handleClearEvents = async () => {
     try {
       await api("/api/workbench/events/clear", { method: "POST" });
@@ -367,6 +631,28 @@ export default function App() {
     } catch (err) {
       notify(err instanceof Error ? err.message : "打开 IDE 失败", "err");
     }
+  };
+
+  const handleRevertFile = (filePath: string) => {
+    const rel = relativeToWorkspace(filePath, workspace);
+    requestConfirm({
+      title: "撤销单文件修改",
+      message: `确定要通过 Git 还原 ${rel} 到 HEAD 状态吗？未提交的修改将被丢弃。`,
+      confirmLabel: "撤销修改",
+      danger: true,
+      onConfirm: async () => {
+        try {
+          await api("/api/workbench/git/revert", {
+            method: "POST",
+            body: JSON.stringify({ dir: workspace, file: rel })
+          });
+          notify(`已撤销 ${rel} 的修改`);
+          void refreshGit();
+        } catch (err) {
+          notify(err instanceof Error ? err.message : "撤销文件失败", "err");
+        }
+      }
+    });
   };
 
   const handleRestoreCheckpoint = (checkpointId: string) => {
@@ -392,6 +678,7 @@ export default function App() {
 
   const handleInspectProcess = async (procId: string) => {
     setProcModal({ procId, logs: "", loading: true });
+    void refreshProcesses();
     try {
       const res = await api<{ info: ManagedProcessInfo; logs: string }>(
         `/api/workbench/processes/${encodeURIComponent(procId)}/logs?tail=200`
@@ -421,6 +708,22 @@ export default function App() {
     }
   };
 
+  const handleStopAllProcesses = async () => {
+    try {
+      const res = await api<{ ok: boolean; stoppedCount: number }>(
+        "/api/workbench/processes/stop-all",
+        { method: "POST" }
+      );
+      notify(`已停止 ${res.stoppedCount} 个运行中的后台进程`);
+      void refreshProcesses();
+      if (procModal) {
+        void handleInspectProcess(procModal.procId);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "停止全部进程失败", "err");
+    }
+  };
+
   const handleCopyDiff = async (diffText: string) => {
     try {
       await navigator.clipboard.writeText(diffText);
@@ -430,52 +733,30 @@ export default function App() {
     }
   };
 
+  const sortedProcesses = useMemo(() => {
+    return [...processes].sort((a, b) => {
+      if (a.status === "running" && b.status !== "running") return -1;
+      if (a.status !== "running" && b.status === "running") return 1;
+      return b.startedAt.localeCompare(a.startedAt);
+    });
+  }, [processes]);
+
   const runningProcesses = useMemo(
-    () => processes.filter((p) => p.status === "running"),
-    [processes]
+    () => sortedProcesses.filter((p) => p.status === "running"),
+    [sortedProcesses]
   );
 
-  // Scope events to the active workspace and current conversation turn (reset after
-  // >= 90s idle gap or when a new turn begins after a completed prior turn).
+  // Workspace-scoped events for the active project
+  const workspaceEvents = useMemo(
+    () => events.filter((e) => matchesWorkspace(e, workspace)),
+    [events, workspace]
+  );
+
+  // Current conversation turn events within active workspace
   const turnScopedEvents = useMemo<WorkbenchToolEvent[]>(() => {
-    const wsLower = workspace.trim().toLowerCase();
-    const scoped = wsLower
-      ? events.filter((e) => {
-          if (e.workingDir) {
-            return e.workingDir.trim().toLowerCase() === wsLower;
-          }
-          if (e.filePath) {
-            const fpLower = e.filePath.trim().toLowerCase();
-            return fpLower === wsLower || fpLower.startsWith(`${wsLower}\\`) || fpLower.startsWith(`${wsLower}/`);
-          }
-          return true;
-        })
-      : events;
-
-    if (scoped.length === 0) return [];
-
-    const IDLE_NEW_TURN_MS = 90_000;
-    let turnStartIdx = 0;
-
-    for (let i = 1; i < scoped.length; i++) {
-      const prev = scoped[i - 1];
-      const curr = scoped[i];
-      const prevTime = Date.parse(prev.timestamp);
-      const currTime = Date.parse(curr.timestamp);
-      const gapMs = !Number.isNaN(prevTime) && !Number.isNaN(currTime) ? currTime - prevTime : 0;
-
-      const prevFinished = prev.status !== "running";
-      const isFreshTurnStart =
-        curr.tool === "report_thought" ||
-        (prevFinished && gapMs >= IDLE_NEW_TURN_MS);
-
-      if (isFreshTurnStart) {
-        turnStartIdx = i;
-      }
-    }
-
-    return scoped.slice(turnStartIdx);
-  }, [events, workspace]);
+    const turns = splitIntoTurns(workspaceEvents);
+    return turns.length > 0 ? turns[turns.length - 1] : [];
+  }, [workspaceEvents]);
 
   const sessionFiles = useMemo<SessionFileChange[]>(() => {
     const map = new Map<string, SessionFileChange>();
@@ -525,8 +806,13 @@ export default function App() {
   }, [events, turnScopedEvents]);
 
   const timelineBlocks = useMemo(
-    () => groupEventsIntoTimeline(events, streamFilter),
-    [events, streamFilter]
+    () =>
+      groupEventsIntoTimeline(
+        scopeToWorkspace ? workspaceEvents : events,
+        streamFilter,
+        searchQuery
+      ),
+    [scopeToWorkspace, workspaceEvents, events, streamFilter, searchQuery]
   );
 
   const handleTopbarMouseDown = (e: React.MouseEvent<HTMLElement>) => {
@@ -591,15 +877,33 @@ export default function App() {
         </nav>
 
         <div className="ag-topbar-right">
-          {runningProcesses.length > 0 && (
+          <button
+            type="button"
+            className={`ag-ro-pill ${readOnlyMode ? "active" : ""}`}
+            title={
+              readOnlyMode
+                ? "只读安全模式已开启（点击恢复完整写入权限）"
+                : "点击开启只读安全模式（拦截写入、删除与命令执行）"
+            }
+            onClick={() => void handleToggleReadOnly()}
+          >
+            {readOnlyMode ? <Lock size={12} /> : <Unlock size={12} />}
+            <span>{readOnlyMode ? "只读锁定" : "可写"}</span>
+          </button>
+
+          {sortedProcesses.length > 0 && (
             <button
               type="button"
-              className="ag-proc-pill"
-              title="查看运行中的后台进程日志"
-              onClick={() => void handleInspectProcess(runningProcesses[0].procId)}
+              className={`ag-proc-pill ${runningProcesses.length === 0 ? "idle" : ""}`}
+              title="管理后台进程与实时日志"
+              onClick={() => void handleInspectProcess(sortedProcesses[0].procId)}
             >
-              <Cpu size={13} className="spin" />
-              <span>{runningProcesses.length} 进程</span>
+              <Cpu size={13} className={runningProcesses.length > 0 ? "spin" : ""} />
+              <span>
+                {runningProcesses.length > 0
+                  ? `${runningProcesses.length} 进程`
+                  : `进程 (${sortedProcesses.length})`}
+              </span>
             </button>
           )}
 
@@ -607,7 +911,7 @@ export default function App() {
             <button
               type="button"
               className="ag-total-diff-pill"
-              title="查看所有修改的文件"
+              title="本轮对话文件改动统计（点击查看详情）"
               onClick={() => setActiveTab("changes")}
             >
               <span className="ag-stat-add">+{totalStats.added}</span>
@@ -706,9 +1010,44 @@ export default function App() {
                     {label}
                   </button>
                 ))}
+
+                <button
+                  type="button"
+                  className={`ag-filter-chip scope-chip ${scopeToWorkspace ? "active" : ""}`}
+                  title={
+                    scopeToWorkspace
+                      ? "当前仅显示选中工作区的动态（点击切换为全部项目）"
+                      : "当前显示全部项目动态（点击仅看当前工作区）"
+                  }
+                  onClick={() => setScopeToWorkspace((v) => !v)}
+                >
+                  {scopeToWorkspace ? "仅当前项目" : "全部项目"}
+                </button>
               </div>
 
               <div className="ag-stream-actions">
+                <div className="ag-search-box">
+                  <Search size={12} />
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="过滤文件名、命令或报错 (Ctrl+K)..."
+                    aria-label="搜索活动流"
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      className="ag-search-clear"
+                      onClick={() => setSearchQuery("")}
+                      aria-label="清空搜索"
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+
                 <span className="ag-sse-label">
                   <Radio size={12} className={sseConnected ? "icon-ok" : "icon-err"} />
                   {sseConnected ? "实时监听中" : "重连中..."}
@@ -748,16 +1087,38 @@ export default function App() {
                 <div className="ag-hero-glow">
                   <Sparkles size={24} />
                 </div>
-                <h2>等待 Gemini 实时操作...</h2>
+                <h2>{searchQuery ? "没有匹配的记录" : "等待 Gemini 实时操作..."}</h2>
                 <p>
-                  当 Gemini 在 <code>{workspace || "本地项目"}</code> 中思考、修改文件或执行命令时，
-                  这里会实时呈现思考过程与 <code>filename +n -n</code> 变更卡片，无冗余 IDE 界面。
+                  {searchQuery ? (
+                    <>当前搜索词 <code>{searchQuery}</code> 下暂无匹配的活动记录。</>
+                  ) : (
+                    <>
+                      当 Gemini 在 <code>{workspace || "本地项目"}</code> 中思考、修改文件或执行命令时，
+                      这里会实时呈现思考过程与 <code>filename +n -n</code> 变更卡片，无冗余 IDE 界面。
+                    </>
+                  )}
                 </p>
               </div>
             ) : (
               <div className="ag-timeline">
                 {timelineBlocks.map((block) =>
-                  block.kind === "explore" ? (
+                  block.kind === "turn_divider" ? (
+                    <div key={block.key} className="ag-turn-divider">
+                      <span className="ag-turn-line" />
+                      <span className="ag-turn-badge">
+                        第 {block.turnIndex} 轮 · {formatTimeShort(block.timestamp)}
+                        {(block.added > 0 || block.removed > 0) && (
+                          <>
+                            {" · "}
+                            {block.added > 0 && <span className="ag-stat-add">+{block.added}</span>}
+                            {block.added > 0 && block.removed > 0 && " "}
+                            {block.removed > 0 && <span className="ag-stat-del">-{block.removed}</span>}
+                          </>
+                        )}
+                      </span>
+                      <span className="ag-turn-line" />
+                    </div>
+                  ) : block.kind === "explore" ? (
                     <ExploreGroup
                       key={block.key}
                       events={block.events}
@@ -775,6 +1136,7 @@ export default function App() {
                       onInspectProcess={(id) => void handleInspectProcess(id)}
                       onStopProcess={(id) => void handleStopProcess(id)}
                       onCopyDiff={(txt) => void handleCopyDiff(txt)}
+                      onRevertFile={gitState.isGitRepo ? handleRevertFile : undefined}
                     />
                   )
                 )}
@@ -831,14 +1193,21 @@ export default function App() {
             <div className="ag-lightbox-head">
               <div className="ag-proc-modal-title">
                 <Cpu size={14} />
-                <span>{procModal.info?.name || procModal.procId}</span>
-                {procModal.info && (
-                  <span className={`bridge-status-tag ${procModal.info.status === "running" ? "ok" : "muted"}`}>
-                    {procModal.info.status}
-                  </span>
+                <span>后台进程管理</span>
+                {runningProcesses.length > 0 && (
+                  <span className="bridge-status-tag ok">{runningProcesses.length} 运行中</span>
                 )}
               </div>
               <div className="ag-head-actions">
+                <button
+                  type="button"
+                  className={`btn-ghost ${procAutoPoll ? "active" : ""}`}
+                  title={procAutoPoll ? "每 1.5 秒自动刷新并跟随底部（点击暂停）" : "已暂停自动刷新（点击恢复）"}
+                  onClick={() => setProcAutoPoll((v) => !v)}
+                >
+                  <Radio size={12} className={procAutoPoll ? "icon-ok" : "icon-muted"} />
+                  {procAutoPoll ? "跟随中" : "已暂停"}
+                </button>
                 <button
                   type="button"
                   className="btn-ghost"
@@ -852,7 +1221,16 @@ export default function App() {
                     className="btn-danger"
                     onClick={() => void handleStopProcess(procModal.procId)}
                   >
-                    <Square size={12} /> 停止进程
+                    <Square size={12} /> 停止当前
+                  </button>
+                )}
+                {runningProcesses.length > 1 && (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => void handleStopAllProcesses()}
+                  >
+                    <Square size={12} /> 全部停止
                   </button>
                 )}
                 <button type="button" className="ag-icon-btn" onClick={() => setProcModal(null)}>
@@ -860,10 +1238,32 @@ export default function App() {
                 </button>
               </div>
             </div>
-            {procModal.info?.command && (
-              <div className="ag-proc-modal-cmd mono">{procModal.info.command}</div>
+
+            {sortedProcesses.length > 1 && (
+              <div className="ag-proc-tabs">
+                {sortedProcesses.map((p) => (
+                  <button
+                    key={p.procId}
+                    type="button"
+                    className={`ag-proc-tab ${p.procId === procModal.procId ? "active" : ""}`}
+                    onClick={() => void handleInspectProcess(p.procId)}
+                  >
+                    <span className={`ag-proc-dot ${p.status === "running" ? "running" : "stopped"}`} />
+                    <span>{p.name || p.procId}</span>
+                  </button>
+                ))}
+              </div>
             )}
-            <pre className="ag-proc-modal-logs">
+
+            {procModal.info?.command && (
+              <div className="ag-proc-modal-cmd mono">
+                <span className={`bridge-status-tag ${procModal.info.status === "running" ? "ok" : "muted"}`}>
+                  {procModal.info.status}
+                </span>
+                <span>{procModal.info.command}</span>
+              </div>
+            )}
+            <pre ref={procLogsRef} className="ag-proc-modal-logs">
               {procModal.loading ? "加载日志中..." : procModal.logs}
             </pre>
           </div>

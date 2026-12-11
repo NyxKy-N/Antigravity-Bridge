@@ -335,4 +335,94 @@ describe("Antigravity Visual Companion Workbench", () => {
     });
     expect(commitRes.status).toBe(200);
   });
+
+  it("enforces read-only safety mode on write tools, exposes audit summary, and stops all background processes", async () => {
+    const { config, workDir, app } = setupHarness();
+    const baseUrl = await listenLocal(app);
+
+    const stateRes = await fetch(`${baseUrl}/api/workbench/state`);
+    const stateJson = (await stateRes.json()) as { csrfToken: string; readOnlyMode: boolean };
+    expect(stateJson.readOnlyMode).toBe(false);
+
+    // Enable read-only mode
+    const roOnRes = await fetch(`${baseUrl}/api/workbench/read-only`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Workbench-Token": stateJson.csrfToken
+      },
+      body: JSON.stringify({ enabled: true })
+    });
+    expect(roOnRes.status).toBe(200);
+    expect(((await roOnRes.json()) as { readOnlyMode: boolean }).readOnlyMode).toBe(true);
+
+    // Write tool should be blocked while read-only mode is active
+    const blockedWriteRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${config.secrets.bearerToken}`
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 11,
+        method: "tools/call",
+        params: {
+          name: "fs_write_file",
+          arguments: { path: path.join(workDir, "blocked.txt"), content: "nope" }
+        }
+      })
+    });
+    expect(blockedWriteRes.status).toBe(200);
+    const blockedJson = (await blockedWriteRes.json()) as {
+      result?: { isError?: boolean; content?: Array<{ text?: string }> };
+    };
+    expect(blockedJson.result?.isError).toBe(true);
+    expect(blockedJson.result?.content?.[0]?.text ?? "").toContain("Read-only safety mode");
+    expect(fs.existsSync(path.join(workDir, "blocked.txt"))).toBe(false);
+
+    // Read-only tool should still succeed
+    const allowedListRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${config.secrets.bearerToken}`
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 12,
+        method: "tools/call",
+        params: {
+          name: "fs_list_dir",
+          arguments: { dir: workDir }
+        }
+      })
+    });
+    expect(allowedListRes.status).toBe(200);
+    const allowedJson = (await allowedListRes.json()) as { result?: { isError?: boolean } };
+    expect(allowedJson.result?.isError).not.toBe(true);
+
+    // Audit summary should report both the blocked write and the successful read
+    const auditRes = await fetch(`${baseUrl}/api/workbench/audit`);
+    expect(auditRes.status).toBe(200);
+    const auditJson = (await auditRes.json()) as {
+      totalCalls: number;
+      successCount: number;
+      errorCount: number;
+      byTool: Array<{ tool: string; total: number; error: number }>;
+    };
+    expect(auditJson.totalCalls).toBeGreaterThanOrEqual(2);
+    expect(auditJson.errorCount).toBeGreaterThanOrEqual(1);
+    expect(auditJson.byTool.some((t) => t.tool === "fs_write_file" && t.error >= 1)).toBe(true);
+
+    // Stop-all processes endpoint works cleanly even with zero running processes
+    const stopAllRes = await fetch(`${baseUrl}/api/workbench/processes/stop-all`, {
+      method: "POST",
+      headers: { "X-Workbench-Token": stateJson.csrfToken }
+    });
+    expect(stopAllRes.status).toBe(200);
+    expect(((await stopAllRes.json()) as { ok: boolean; stoppedCount: number }).ok).toBe(true);
+  });
 });

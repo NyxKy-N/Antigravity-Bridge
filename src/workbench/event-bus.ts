@@ -38,6 +38,7 @@ export type WorkbenchStreamMessage =
   | { type: "tool_update"; event: WorkbenchToolEvent }
   | { type: "tool_end"; event: WorkbenchToolEvent }
   | { type: "workspace_changed"; workspace: string; recentWorkspaces: string[] }
+  | { type: "read_only_changed"; readOnlyMode: boolean }
   | {
       type: "file_changed";
       filePath: string;
@@ -87,6 +88,7 @@ export class WorkbenchEventBus {
   private persistHistoryTimer?: NodeJS.Timeout;
   private currentWorkspace: string;
   private recentWorkspaces: string[] = [];
+  private readOnlyMode = false;
 
   constructor(initialWorkspace?: string, dataDir?: string) {
     const fallback = initialWorkspace ? path.resolve(initialWorkspace) : process.cwd();
@@ -106,7 +108,11 @@ export class WorkbenchEventBus {
       const parsed = JSON.parse(fs.readFileSync(this.statePath, "utf8")) as {
         currentWorkspace?: unknown;
         recentWorkspaces?: unknown;
+        readOnlyMode?: unknown;
       };
+      if (typeof parsed.readOnlyMode === "boolean") {
+        this.readOnlyMode = parsed.readOnlyMode;
+      }
       const validRecent: string[] = [];
       if (Array.isArray(parsed.recentWorkspaces)) {
         for (const item of parsed.recentWorkspaces) {
@@ -196,7 +202,8 @@ export class WorkbenchEventBus {
         JSON.stringify(
           {
             currentWorkspace: this.currentWorkspace,
-            recentWorkspaces: this.recentWorkspaces
+            recentWorkspaces: this.recentWorkspaces,
+            readOnlyMode: this.readOnlyMode
           },
           null,
           2
@@ -215,6 +222,21 @@ export class WorkbenchEventBus {
 
   getRecentWorkspaces(): string[] {
     return [...this.recentWorkspaces];
+  }
+
+  isReadOnlyMode(): boolean {
+    return this.readOnlyMode;
+  }
+
+  setReadOnlyMode(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.readOnlyMode === next) return;
+    this.readOnlyMode = next;
+    this.persistWorkspaces();
+    this.broadcast({
+      type: "read_only_changed",
+      readOnlyMode: this.readOnlyMode
+    });
   }
 
   setWorkspace(dir: string): void {

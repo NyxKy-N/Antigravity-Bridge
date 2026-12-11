@@ -420,6 +420,7 @@ export function createWorkbenchRouter(
       currentWorkspace: bus?.getCurrentWorkspace() ?? process.cwd(),
       recentWorkspaces: bus?.getRecentWorkspaces() ?? [process.cwd()],
       events: bus?.getEvents(120) ?? [],
+      readOnlyMode: bus?.isReadOnlyMode() ?? false,
       tasks: deps.taskManager.listTasks(30),
       processes: deps.processManager?.list() ?? [],
       health: {
@@ -785,6 +786,23 @@ export function createWorkbenchRouter(
     }
   });
 
+  router.post("/api/workbench/git/push", requireLocalAccess, async (req, res) => {
+    try {
+      const dir = typeof req.body?.dir === "string" ? req.body.dir.trim() : "";
+      const cwd = validateWorkingDir(dir, deps.config.allowedRoots);
+      const result = await runGitAction(cwd, ["push"]);
+      if (result.code !== 0) {
+        throw new Error(result.stderr.trim() || result.stdout.trim() || `git push failed (exit ${result.code})`);
+      }
+      res.json({ ok: true, output: (result.stdout || result.stderr).trim() || "Pushed successfully." });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  });
+
   router.post("/api/workbench/terminal", requireLocalAccess, async (req, res) => {
     try {
       const dir =
@@ -896,6 +914,42 @@ export function createWorkbenchRouter(
         error: err instanceof Error ? err.message : String(err)
       });
     }
+  });
+
+  router.post("/api/workbench/processes/stop-all", requireLocalAccess, async (_req, res) => {
+    try {
+      const pm = deps.processManager;
+      if (!pm) {
+        res.json({ ok: true, stoppedCount: 0 });
+        return;
+      }
+      const running = pm.list().filter((p) => p.status === "running");
+      let stoppedCount = 0;
+      for (const proc of running) {
+        try {
+          await pm.stop(proc.procId);
+          stoppedCount++;
+        } catch {
+          // continue stopping remaining processes
+        }
+      }
+      res.json({ ok: true, stoppedCount });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  });
+
+  router.post("/api/workbench/read-only", requireLocalAccess, (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    deps.workbenchBus?.setReadOnlyMode(enabled);
+    res.json({ ok: true, readOnlyMode: deps.workbenchBus?.isReadOnlyMode() ?? enabled });
+  });
+
+  router.get("/api/workbench/audit", requireLocalAccess, (_req, res) => {
+    res.json(deps.auditLogger.getSummary(500));
   });
 
   return router;

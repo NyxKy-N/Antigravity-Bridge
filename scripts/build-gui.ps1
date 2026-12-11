@@ -4,10 +4,22 @@
 #>
 param(
     [switch]$CreateDesktopShortcut,
-    [switch]$Restart
+    [switch]$Restart,
+    [switch]$Detached
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($Detached) {
+    $scriptPath = $MyInvocation.MyCommand.Path
+    $argParts = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "Start-Sleep -Milliseconds 700; & '$scriptPath' -Restart")
+    if ($CreateDesktopShortcut) {
+        $argParts[4] += " -CreateDesktopShortcut"
+    }
+    Start-Process -FilePath "powershell.exe" -ArgumentList $argParts -WindowStyle Hidden
+    Write-Host "Scheduled detached GUI rebuild & restart in background." -ForegroundColor Cyan
+    exit 0
+}
 
 if ($Restart) {
     $running = Get-Process -Name "AntigravityBridgeGUI" -ErrorAction SilentlyContinue

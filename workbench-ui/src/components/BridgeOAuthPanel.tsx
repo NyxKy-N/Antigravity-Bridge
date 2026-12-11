@@ -77,6 +77,27 @@ interface OAuthPayload {
   recentHttpLogs: HttpLogEntry[];
 }
 
+interface AuditSummaryPayload {
+  totalCalls: number;
+  successCount: number;
+  errorCount: number;
+  byTool: Array<{
+    tool: string;
+    total: number;
+    success: number;
+    error: number;
+    lastUsedAt: string;
+  }>;
+  recent: Array<{
+    timestamp: string;
+    tool: string;
+    outcome: "started" | "success" | "error";
+    authMethod: string;
+    workingDir?: string;
+    details?: Record<string, unknown>;
+  }>;
+}
+
 interface BridgeOAuthPanelProps {
   hostState: HostBridgeState;
   onNotify: (msg: string, type?: "ok" | "err") => void;
@@ -100,6 +121,7 @@ export function BridgeOAuthPanel({
   onRequestConfirm
 }: BridgeOAuthPanelProps) {
   const [data, setData] = useState<OAuthPayload | null>(null);
+  const [auditData, setAuditData] = useState<AuditSummaryPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [showPass, setShowPass] = useState(false);
@@ -111,8 +133,12 @@ export function BridgeOAuthPanel({
   const loadOAuthData = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const res = await api<OAuthPayload>("/api/workbench/oauth");
+      const [res, auditRes] = await Promise.all([
+        api<OAuthPayload>("/api/workbench/oauth"),
+        api<AuditSummaryPayload>("/api/workbench/audit").catch(() => null)
+      ]);
       setData(res);
+      if (auditRes) setAuditData(auditRes);
     } catch (err) {
       if (!silent) {
         onNotify(`加载 OAuth 与隧道信息失败: ${err instanceof Error ? err.message : String(err)}`, "err");
@@ -551,6 +577,73 @@ export function BridgeOAuthPanel({
                 ))}
               </tbody>
             </table>
+          </div>
+        )}
+      </section>
+
+      {/* Tool Call Audit Summary */}
+      <section className="bridge-section">
+        <div className="bridge-section-head">
+          <h2>工具调用审计统计</h2>
+          {auditData && (
+            <div className="audit-kpi-row">
+              <span className="bridge-status-tag muted tabular">总计 {auditData.totalCalls}</span>
+              <span className="bridge-status-tag ok tabular">成功 {auditData.successCount}</span>
+              {auditData.errorCount > 0 && (
+                <span className="bridge-status-tag err tabular">失败 {auditData.errorCount}</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {!auditData || auditData.byTool.length === 0 ? (
+          <div className="empty-hint">暂无工具调用审计记录</div>
+        ) : (
+          <div className="audit-grid">
+            <div className="audit-tools-chips">
+              {auditData.byTool.slice(0, 14).map((item) => (
+                <div key={item.tool} className={`audit-tool-chip ${item.error > 0 ? "has-err" : ""}`}>
+                  <span className="mono">{item.tool}</span>
+                  <span className="audit-chip-count tabular">{item.total}</span>
+                  {item.error > 0 && (
+                    <span className="audit-chip-err tabular">✕{item.error}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="http-log-table-wrap">
+              <table className="http-log-table">
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>工具</th>
+                    <th>结果</th>
+                    <th>来源</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {auditData.recent.slice(0, 20).map((entry, idx) => (
+                    <tr key={`${entry.timestamp}-${entry.tool}-${idx}`}>
+                      <td className="tabular muted-caption">
+                        {new Date(entry.timestamp).toLocaleTimeString()}
+                      </td>
+                      <td className="mono">{entry.tool}</td>
+                      <td>
+                        <span className={`http-status ${entry.outcome === "error" ? "err" : "ok"}`}>
+                          {entry.outcome === "error"
+                            ? entry.details?.blockedByReadOnlyMode
+                              ? "只读拦截"
+                              : "失败"
+                            : "成功"}
+                        </span>
+                      </td>
+                      <td className="muted-caption">{entry.authMethod}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>

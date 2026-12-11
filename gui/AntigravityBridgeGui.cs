@@ -1992,6 +1992,35 @@ namespace AntigravityBridgeGui
                     {
                         SwitchMainView(false);
                     }
+                    else if (action == "notify_tray")
+                    {
+                        bool isBackground = !Visible || WindowState == FormWindowState.Minimized || Form.ActiveForm == null;
+                        if (isBackground && trayIcon != null)
+                        {
+                            string title = "Antigravity Bridge";
+                            string message = "任务已完成";
+                            bool isError = false;
+                            object tObj, mObj, eObj;
+                            if (msg.TryGetValue("title", out tObj) && tObj != null && !string.IsNullOrEmpty(tObj.ToString()))
+                            {
+                                title = tObj.ToString();
+                            }
+                            if (msg.TryGetValue("message", out mObj) && mObj != null && !string.IsNullOrEmpty(mObj.ToString()))
+                            {
+                                message = mObj.ToString();
+                            }
+                            if (msg.TryGetValue("isError", out eObj) && eObj is bool)
+                            {
+                                isError = (bool)eObj;
+                            }
+                            trayIcon.ShowBalloonTip(
+                                3500,
+                                title,
+                                message,
+                                isError ? ToolTipIcon.Error : ToolTipIcon.Info
+                            );
+                        }
+                    }
                 });
             }
             catch

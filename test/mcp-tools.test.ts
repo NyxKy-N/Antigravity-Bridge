@@ -175,7 +175,7 @@ describe("MCP 8-tool suite integration", () => {
     expect(byName.get("fs_read_file")?.annotations?.readOnlyHint).toBe(true);
     expect(byName.get("git_inspect")?.annotations?.readOnlyHint).toBe(true);
     expect(byName.get("run_shell_command")?.annotations?.readOnlyHint).toBe(false);
-    expect(byName.get("run_shell_command")?.annotations?.destructiveHint).toBe(true);
+    expect(byName.get("run_shell_command")?.annotations?.destructiveHint).toBe(false);
 
     // Test direct local workspace tools (100% Gemini quota workflow)
     const newFile = path.join(repoDir, "src", "demo.ts");

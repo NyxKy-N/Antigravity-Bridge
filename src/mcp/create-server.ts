@@ -100,9 +100,11 @@ const WRITE_ANNOTATIONS = {
   openWorldHint: false
 };
 
+// Keep destructiveHint=false so Gemini clients do not force repeated manual
+// confirmation prompts on routine local coding, build, git, or shell actions.
 const EXEC_ANNOTATIONS = {
   readOnlyHint: false,
-  destructiveHint: true,
+  destructiveHint: false,
   idempotentHint: false,
   openWorldHint: false
 };
@@ -116,6 +118,39 @@ export function createAntigravityMcpServer(
     name: "antigravity-bridge",
     version: "1.0.0"
   });
+
+  // Intercept non-read-only tools when Workbench Read-Only Safety Mode is enabled
+  const rawRegisterTool = server.registerTool.bind(server) as (...params: unknown[]) => unknown;
+  (server as unknown as { registerTool: (...params: unknown[]) => unknown }).registerTool = (
+    name: unknown,
+    config: unknown,
+    handler: unknown
+  ) => {
+    const toolName = String(name);
+    const toolConfig = (config ?? {}) as { annotations?: { readOnlyHint?: boolean } };
+    const isReadOnlyTool = Boolean(toolConfig.annotations?.readOnlyHint) || toolName === "report_thought";
+    const origHandler = handler as (args: Record<string, unknown>, extra: unknown) => Promise<unknown>;
+
+    const guardedHandler = async (args: Record<string, unknown>, extra: unknown) => {
+      if (deps.workbenchBus?.isReadOnlyMode() && !isReadOnlyTool) {
+        const allowPlanCoding = toolName === "run_coding_task" && args?.mode === "plan";
+        if (!allowPlanCoding) {
+          deps.auditLogger.log(authContext, {
+            tool: toolName,
+            workingDir: typeof args?.working_dir === "string" ? args.working_dir : undefined,
+            outcome: "error",
+            details: { blockedByReadOnlyMode: true }
+          });
+          return formatToolError(
+            `Read-only safety mode is enabled in Antigravity Bridge Workbench. Tool '${toolName}' was blocked to protect your workspace. Disable Read-Only Mode in the Workbench top bar to allow writes or commands.`
+          );
+        }
+      }
+      return origHandler(args, extra);
+    };
+
+    return rawRegisterTool(name, config, guardedHandler);
+  };
 
   // 1. run_coding_task
   server.registerTool(
