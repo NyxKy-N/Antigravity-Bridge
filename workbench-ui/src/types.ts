@@ -169,7 +169,10 @@ export function isReadExploreTool(tool: string): boolean {
     tool === "fs_list_dir" ||
     tool === "fs_search" ||
     tool === "fs_find_files" ||
+    tool === "code_outline" ||
+    tool === "code_find_references" ||
     tool === "git_inspect" ||
+    tool === "git_log" ||
     tool === "list_tasks" ||
     tool === "list_models" ||
     tool === "list_conversations" ||
@@ -178,6 +181,9 @@ export function isReadExploreTool(tool: string): boolean {
     tool === "adb_devices" ||
     tool === "adb_logcat" ||
     tool === "adb_ui_dump" ||
-    tool === "net_list_ports"
+    tool === "net_list_ports" ||
+    tool === "desktop_list_windows" ||
+    tool === "sys_hardware_info" ||
+    tool === "apk_inspect"
   );
 }

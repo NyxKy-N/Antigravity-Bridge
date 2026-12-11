@@ -19,11 +19,16 @@ import {
   readWindowsClipboard,
   writeWindowsClipboard
 } from "../local/clipboard-tools.js";
+import { extractCodeOutline, findCodeReferences } from "../local/code-nav-tools.js";
+import { querySqliteDatabase } from "../local/db-tools.js";
+import { captureDesktopScreenshot, listDesktopWindows } from "../local/desktop-tools.js";
 import { runProjectDiagnostics } from "../local/diagnostics-tools.js";
+import { gitBranchManage, gitLogHistory, gitStashManage } from "../local/git-workflow-tools.js";
 import { performHttpRequest } from "../local/http-tools.js";
 import { ProjectMemoryStore } from "../local/memory-store.js";
 import { killProcessByPort, listListeningPorts } from "../local/network-tools.js";
 import { BackgroundProcessManager } from "../local/process-manager.js";
+import { getSystemHardwareInfo, inspectApkFile } from "../local/system-inspect-tools.js";
 import type { LocalWorkspaceTools } from "../local/workspace-tools.js";
 import type { AuditLogger } from "../security/audit-log.js";
 import type { AppConfig, AuthContext, TaskRecord } from "../types.js";
@@ -2016,6 +2021,356 @@ export function createAntigravityMcpServer(
             : r.details,
         (r) => ({ port: r.port, killedCount: r.killedPids.length })
       )
+  );
+
+  // 46. code_outline
+  server.registerTool(
+    "code_outline",
+    {
+      title: "Extract Code Symbol Outline",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Extracts classes, interfaces, types, enums, functions, and methods with exact 1-based line numbers from a source file (TS/JS/C#/Kotlin/Java/Python/Go/Rust) without reading the entire file.",
+      inputSchema: {
+        path: z.string().min(1).describe("Absolute path to the source file."),
+        max_symbols: z.number().int().min(10).max(500).optional().default(200),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "code_outline",
+        undefined,
+        () => extractCodeOutline({ path: args.path, maxSymbols: args.max_symbols }, deps.config.allowedRoots),
+        (r) => `Extracted ${r.symbolCount} symbol(s) from ${r.path} (${r.totalLines} lines).`,
+        (r) => ({ symbolCount: r.symbolCount, totalLines: r.totalLines })
+      )
+  );
+
+  // 47. code_find_references
+  server.registerTool(
+    "code_find_references",
+    {
+      title: "Find Symbol Definitions & References",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Finds exact identifier occurrences of a symbol across a workspace, prioritizing likely definitions over usages and skipping build/dependency directories.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the workspace directory."),
+        symbol: z.string().min(1).describe("Exact symbol identifier to search for."),
+        file_glob: z.string().optional().describe("Optional filename glob filter (e.g. '*.ts' or '*.cs')."),
+        max_results: z.number().int().min(1).max(300).optional().default(100),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "code_find_references",
+        args.working_dir,
+        () =>
+          findCodeReferences(
+            {
+              workingDir: args.working_dir,
+              symbol: args.symbol,
+              fileGlob: args.file_glob,
+              maxResults: args.max_results
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Found ${r.totalMatches} reference(s) (${r.definitionCount} definition(s)) for '${r.symbol}'.`,
+        (r) => ({ symbol: r.symbol, totalMatches: r.totalMatches, definitions: r.definitionCount })
+      )
+  );
+
+  // 48. git_log
+  server.registerTool(
+    "git_log",
+    {
+      title: "Git Commit History",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Inspects recent Git commit history with hashes, authors, dates, subjects, and optional --stat change summaries.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the Git repository."),
+        limit: z.number().int().min(1).max(100).optional().default(15),
+        file: z.string().optional().describe("Optional relative file path filter."),
+        ref: z.string().optional().describe("Optional branch, tag, or commit range (e.g. origin/main..HEAD)."),
+        include_stat: z.boolean().optional().default(false),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "git_log",
+        args.working_dir,
+        () =>
+          gitLogHistory(
+            {
+              workingDir: args.working_dir,
+              limit: args.limit,
+              file: args.file,
+              ref: args.ref,
+              includeStat: args.include_stat
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `Retrieved ${r.count} commit(s) from Git history.`,
+        (r) => ({ count: r.count })
+      )
+  );
+
+  // 49. git_branch
+  server.registerTool(
+    "git_branch",
+    {
+      title: "Manage Git Branches & Ref Diffs",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Lists, creates, switches, or deletes Git branches, or compares diffs between two refs (action='diff_refs').",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the Git repository."),
+        action: z.enum(["list", "create", "checkout", "delete", "diff_refs"]),
+        name: z.string().optional().describe("Target branch name for create/checkout/delete."),
+        base_ref: z.string().optional().describe("Base ref for create or diff_refs (default HEAD~1)."),
+        compare_ref: z.string().optional().describe("Target ref for diff_refs (default HEAD)."),
+        force: z.boolean().optional().default(false).describe("Use -D when deleting a branch."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "git_branch",
+        args.working_dir,
+        () =>
+          gitBranchManage(
+            {
+              workingDir: args.working_dir,
+              action: args.action,
+              name: args.name,
+              baseRef: args.base_ref,
+              compareRef: args.compare_ref,
+              force: args.force
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `git_branch(${r.action}) completed on branch '${r.currentBranch}'.`,
+        (r) => ({ action: r.action, currentBranch: r.currentBranch })
+      )
+  );
+
+  // 50. git_stash
+  server.registerTool(
+    "git_stash",
+    {
+      title: "Manage Git Stash",
+      annotations: WRITE_ANNOTATIONS,
+      description:
+        "Lists, pushes, pops, applies, or drops Git stash entries to safely shelve and restore work-in-progress changes.",
+      inputSchema: {
+        working_dir: z.string().min(1).describe("Absolute path to the Git repository."),
+        action: z.enum(["list", "push", "pop", "apply", "drop"]),
+        message: z.string().optional().describe("Optional stash message when pushing."),
+        stash_ref: z.string().optional().describe("Optional stash ref (e.g. stash@{0}) for pop/apply/drop."),
+        include_untracked: z.boolean().optional().default(true),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "git_stash",
+        args.working_dir,
+        () =>
+          gitStashManage(
+            {
+              workingDir: args.working_dir,
+              action: args.action,
+              message: args.message,
+              stashRef: args.stash_ref,
+              includeUntracked: args.include_untracked
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `git_stash(${r.action}) completed.`,
+        (r) => ({ action: r.action })
+      )
+  );
+
+  // 51. apk_inspect
+  server.registerTool(
+    "apk_inspect",
+    {
+      title: "Inspect Android APK Metadata",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Inspects a local Android .apk file using aapt2 (with ZIP fallback) to extract package name, versionCode/versionName, SDK levels, launchable activity, permissions, DEX files, and native .so libraries.",
+      inputSchema: {
+        apk_path: z.string().min(1).describe("Absolute path to the .apk file."),
+        include_permissions: z.boolean().optional().default(true),
+        include_entries: z.boolean().optional().default(true),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "apk_inspect",
+        undefined,
+        () =>
+          inspectApkFile(
+            {
+              apkPath: args.apk_path,
+              includePermissions: args.include_permissions,
+              includeEntries: args.include_entries
+            },
+            deps.config.allowedRoots
+          ),
+        (r) =>
+          `Inspected APK ${r.packageName || r.apkPath} (${Math.round(r.sizeBytes / 1024)} KB via ${r.toolUsed}).`,
+        (r) => ({ packageName: r.packageName, toolUsed: r.toolUsed, sizeBytes: r.sizeBytes })
+      )
+  );
+
+  // 52. sys_hardware_info
+  server.registerTool(
+    "sys_hardware_info",
+    {
+      title: "System Hardware & Thermal Snapshot",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Queries local Windows CPU load/cores, RAM usage, disk free space, and NVIDIA GPU temperature/utilization/VRAM (when nvidia-smi is available).",
+      inputSchema: {
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    () =>
+      runAudited(
+        "sys_hardware_info",
+        undefined,
+        () => getSystemHardwareInfo(),
+        () => "Collected local Windows CPU, memory, disk, and GPU snapshot.",
+        () => ({ ok: true })
+      )
+  );
+
+  // 53. db_query
+  server.registerTool(
+    "db_query",
+    {
+      title: "Query Local SQLite Database",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Inspects tables, schemas, or executes SQL queries against a local SQLite database file (.db / .sqlite) and returns structured JSON rows.",
+      inputSchema: {
+        db_path: z.string().min(1).describe("Absolute path to the local SQLite database file."),
+        mode: z.enum(["query", "list_tables", "describe_table"]).optional().default("query"),
+        sql: z.string().optional().describe("SQL query string when mode='query'."),
+        table_name: z.string().optional().describe("Table name when mode='describe_table'."),
+        max_rows: z.number().int().min(1).max(500).optional().default(100),
+        read_only: z.boolean().optional().default(true).describe("Open database in read-only mode (default true)."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "db_query",
+        undefined,
+        () =>
+          querySqliteDatabase(
+            {
+              dbPath: args.db_path,
+              mode: args.mode,
+              sql: args.sql,
+              tableName: args.table_name,
+              maxRows: args.max_rows,
+              readOnly: args.read_only
+            },
+            deps.config.allowedRoots
+          ),
+        (r) => `SQLite (${r.engine}) returned ${r.rowCount} row(s)${r.truncated ? " (truncated)" : ""}.`,
+        (r) => ({ engine: r.engine, rowCount: r.rowCount })
+      )
+  );
+
+  // 54. desktop_list_windows
+  server.registerTool(
+    "desktop_list_windows",
+    {
+      title: "List Visible Desktop Windows",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Lists currently visible top-level Windows desktop windows with HWND, PID, process name, window title, and bounds.",
+      inputSchema: {
+        filter: z.string().optional().describe("Optional case-insensitive substring filter on title or process name."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    (args) =>
+      runAudited(
+        "desktop_list_windows",
+        undefined,
+        () => listDesktopWindows({ filter: args.filter }),
+        (r) => `Found ${r.count} visible desktop window(s).`,
+        (r) => ({ count: r.count })
+      )
+  );
+
+  // 55. desktop_screenshot
+  server.registerTool(
+    "desktop_screenshot",
+    {
+      title: "Capture Windows Desktop or App Window Screenshot",
+      annotations: READ_ONLY_ANNOTATIONS,
+      description:
+        "Captures a PNG screenshot of the Windows primary screen or a specific visible desktop application window (matched by title or process name, e.g. 'AntigravityBridgeGUI') and returns it inline.",
+      inputSchema: {
+        window_filter: z
+          .string()
+          .optional()
+          .describe("Optional title or process name substring to capture a specific window instead of the full screen."),
+        save_path: z.string().optional().describe("Optional absolute path to also save the PNG."),
+        thought: THOUGHT_SCHEMA
+      }
+    },
+    async (args) => {
+      try {
+        const res = await captureDesktopScreenshot(
+          {
+            windowFilter: args.window_filter,
+            savePath: args.save_path
+          },
+          deps.config.allowedRoots
+        );
+        if (activeEventId && res.base64Png) {
+          deps.workbenchBus?.setEventImage(activeEventId, Buffer.from(res.base64Png, "base64"));
+        }
+        deps.auditLogger.log(authContext, {
+          tool: "desktop_screenshot",
+          outcome: "success",
+          details: { target: res.target, width: res.width, height: res.height, bytes: res.bytes }
+        });
+        const { base64Png, ...meta } = res;
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: `Captured desktop screenshot of '${res.target}' (${res.width}x${res.height}, ${res.bytes} bytes).\n\n${JSON.stringify(meta, null, 2)}`
+            },
+            {
+              type: "image" as const,
+              data: base64Png,
+              mimeType: "image/png"
+            }
+          ]
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        deps.auditLogger.log(authContext, {
+          tool: "desktop_screenshot",
+          outcome: "error",
+          details: { windowFilter: args.window_filter, error: msg }
+        });
+        return formatToolError(msg);
+      }
+    }
   );
 
   return server;

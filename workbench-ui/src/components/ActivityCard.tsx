@@ -69,7 +69,8 @@ export function ActivityItem({
   const isScreenshot =
     event.tool === "browser_screenshot" ||
     event.tool === "browser_interact" ||
-    event.tool === "adb_screencap";
+    event.tool === "adb_screencap" ||
+    event.tool === "desktop_screenshot";
   const isCheckpoint = event.tool === "checkpoint_create";
 
   const [expanded, setExpanded] = useState<boolean>(
@@ -280,10 +281,15 @@ export function ActivityItem({
     );
   }
 
-  // 3. Screenshot Card (browser_screenshot / adb_screencap)
+  // 3. Screenshot Card (browser_screenshot / browser_interact / adb_screencap / desktop_screenshot)
   if (isScreenshot) {
     const imgUrl = event.hasImage ? `/api/workbench/event-image/${encodeURIComponent(event.id)}` : "";
-    const title = event.tool === "adb_screencap" ? `Android 截屏 · ${event.summary}` : `页面截图 · ${event.summary}`;
+    const title =
+      event.tool === "adb_screencap"
+        ? `Android 截屏 · ${event.summary}`
+        : event.tool === "desktop_screenshot"
+          ? `桌面窗口截屏 · ${event.summary}`
+          : `页面截图 · ${event.summary}`;
     return (
       <div className={`ag-step-wrap ${event.status === "running" ? "is-running" : ""}`}>
         {event.thought && (

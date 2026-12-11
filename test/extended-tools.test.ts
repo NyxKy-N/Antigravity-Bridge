@@ -1,10 +1,13 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CheckpointManager } from "../src/local/checkpoint-manager.js";
+import { extractCodeOutline, findCodeReferences } from "../src/local/code-nav-tools.js";
 import { parseDiagnosticsOutput } from "../src/local/diagnostics-tools.js";
+import { gitBranchManage, gitLogHistory, gitStashManage } from "../src/local/git-workflow-tools.js";
 import { performHttpRequest } from "../src/local/http-tools.js";
 import { listListeningPorts } from "../src/local/network-tools.js";
 import { BackgroundProcessManager } from "../src/local/process-manager.js";
@@ -150,5 +153,67 @@ describe("Extended local tools", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it("extracts code outline, finds symbol references, and manages git log/branch/stash", async () => {
+    const root = makeTempDir("ag-ext-nav-");
+    const srcDir = path.join(root, "src");
+    fs.mkdirSync(srcDir, { recursive: true });
+
+    const serviceFile = path.join(srcDir, "service.ts");
+    const callerFile = path.join(srcDir, "caller.ts");
+    fs.writeFileSync(
+      serviceFile,
+      [
+        "export interface UserProfile { id: string; }",
+        "export class AuthService {",
+        "  verifyToken(token: string): boolean {",
+        "    return token.length > 0;",
+        "  }",
+        "}",
+        "export function helperFn(x: number) { return x + 1; }"
+      ].join("\n"),
+      "utf8"
+    );
+    fs.writeFileSync(
+      callerFile,
+      "import { AuthService } from './service';\nconst svc = new AuthService();\nsvc.verifyToken('abc');\n",
+      "utf8"
+    );
+
+    const outline = extractCodeOutline({ path: serviceFile }, []);
+    expect(outline.symbols.map((s) => s.name)).toEqual(
+      expect.arrayContaining(["UserProfile", "AuthService", "verifyToken", "helperFn"])
+    );
+
+    const refs = findCodeReferences({ workingDir: root, symbol: "AuthService" }, []);
+    expect(refs.totalMatches).toBeGreaterThanOrEqual(3);
+    expect(refs.definitionCount).toBeGreaterThanOrEqual(1);
+    expect(refs.references[0].isDefinition).toBe(true);
+
+    // Git log / branch / stash
+    execFileSync("git", ["init"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["add", "-A"], { cwd: root, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "initial commit"], { cwd: root, stdio: "ignore" });
+
+    const logRes = await gitLogHistory({ workingDir: root, limit: 5, includeStat: true }, []);
+    expect(logRes.count).toBe(1);
+    expect(logRes.commits[0].subject).toBe("initial commit");
+
+    const brCreate = await gitBranchManage({ workingDir: root, action: "create", name: "feat/demo" }, []);
+    expect(brCreate.currentBranch).toBe("feat/demo");
+
+    fs.writeFileSync(path.join(root, "wip.txt"), "draft\n", "utf8");
+    const stashPush = await gitStashManage({ workingDir: root, action: "push", message: "wip draft" }, []);
+    expect(stashPush.action).toBe("push");
+    expect(fs.existsSync(path.join(root, "wip.txt"))).toBe(false);
+
+    const stashList = await gitStashManage({ workingDir: root, action: "list" }, []);
+    expect(stashList.entries?.length).toBe(1);
+
+    await gitStashManage({ workingDir: root, action: "pop" }, []);
+    expect(fs.existsSync(path.join(root, "wip.txt"))).toBe(true);
   });
 });
