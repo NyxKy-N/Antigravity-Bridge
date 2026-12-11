@@ -2375,3 +2375,77 @@ export function createAntigravityMcpServer(
 
   return server;
 }
+
+export interface RegisteredToolCatalogItem {
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  readOnly: boolean;
+  parameters: string[];
+}
+
+function inferToolCategory(name: string): string {
+  if (name.startsWith("fs_") || name.startsWith("code_")) return "文件与代码";
+  if (name.startsWith("git_")) return "Git 版本控制";
+  if (name.startsWith("adb_") || name === "apk_inspect") return "Android & ADB";
+  if (name.startsWith("browser_") || name.startsWith("desktop_")) return "浏览器与桌面视觉";
+  if (
+    name.startsWith("plan_") ||
+    name.startsWith("memory_") ||
+    name.startsWith("checkpoint_") ||
+    name === "report_thought"
+  ) {
+    return "Agent 规划与记忆";
+  }
+  if (
+    name.startsWith("proc_") ||
+    name === "run_shell_command" ||
+    name === "run_coding_task" ||
+    name === "get_task_status" ||
+    name === "cancel_task" ||
+    name === "list_tasks" ||
+    name === "list_models" ||
+    name === "list_conversations" ||
+    name === "project_diagnostics"
+  ) {
+    return "引擎、命令与诊断";
+  }
+  return "系统、网络与数据";
+}
+
+let cachedCatalog: RegisteredToolCatalogItem[] | null = null;
+
+export function listRegisteredToolsCatalog(deps: McpBridgeDeps): RegisteredToolCatalogItem[] {
+  if (cachedCatalog) return cachedCatalog;
+  const items: RegisteredToolCatalogItem[] = [];
+  const origProto = McpServer.prototype.registerTool;
+  const protoHolder = McpServer.prototype as unknown as {
+    registerTool: (...args: unknown[]) => unknown;
+  };
+  protoHolder.registerTool = function (name: unknown, config: unknown) {
+    const toolName = String(name);
+    const cfg = (config ?? {}) as {
+      title?: string;
+      description?: string;
+      annotations?: { readOnlyHint?: boolean };
+      inputSchema?: Record<string, unknown>;
+    };
+    items.push({
+      name: toolName,
+      title: cfg.title || toolName,
+      description: cfg.description || "",
+      category: inferToolCategory(toolName),
+      readOnly: Boolean(cfg.annotations?.readOnlyHint) || toolName === "report_thought",
+      parameters: cfg.inputSchema ? Object.keys(cfg.inputSchema) : []
+    });
+    return undefined;
+  };
+  try {
+    createAntigravityMcpServer(deps);
+  } finally {
+    McpServer.prototype.registerTool = origProto;
+  }
+  cachedCatalog = items;
+  return items;
+}

@@ -576,5 +576,15 @@ describe("Antigravity Visual Companion Workbench", () => {
       headers: { "X-Workbench-Token": stateJson.csrfToken }
     });
     expect(clearPlanRes.status).toBe(200);
+
+    // Tools catalog endpoint lists all 55 registered tools with usage stats
+    const toolsRes = await fetch(`${baseUrl}/api/workbench/tools`);
+    expect(toolsRes.status).toBe(200);
+    const toolsJson = (await toolsRes.json()) as {
+      total: number;
+      tools: Array<{ name: string; category: string; readOnly: boolean; calls: number }>;
+    };
+    expect(toolsJson.total).toBe(55);
+    expect(toolsJson.tools.some((t) => t.name === "plan_set" && t.calls >= 1)).toBe(true);
   });
 });

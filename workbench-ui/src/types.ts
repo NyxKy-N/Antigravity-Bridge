@@ -105,8 +105,28 @@ export interface SessionFileChange {
   lastDiff?: WorkbenchEventDiff;
 }
 
-export type MainTab = "stream" | "changes" | "bridge";
+export type MainTab = "stream" | "changes" | "tools" | "bridge";
 export type StreamFilter = "all" | "edits" | "commands" | "thoughts";
+
+export interface ToolCatalogItem {
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  readOnly: boolean;
+  parameters: string[];
+  calls: number;
+  errors: number;
+  lastUsedAt: string | null;
+}
+
+export interface ToolCatalogResponse {
+  total: number;
+  readOnlyCount: number;
+  writeExecCount: number;
+  readOnlyMode: boolean;
+  tools: ToolCatalogItem[];
+}
 
 export function normalizePath(p: string): string {
   return String(p || "").replace(/\//g, "\\");

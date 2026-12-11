@@ -34,6 +34,7 @@ import {
   Square,
   Trash2,
   Unlock,
+  Wrench,
   X,
   FileDown
 } from "lucide-react";
@@ -41,6 +42,7 @@ import { ActivityItem, ExploreGroup, type ExpandSignal } from "./components/Acti
 import { BridgeOAuthPanel } from "./components/BridgeOAuthPanel";
 import { ChangesView } from "./components/ChangesView";
 import { ConfirmDialog } from "./components/ConfirmDialog";
+import { ToolsCatalogView } from "./components/ToolsCatalogView";
 import {
   baseName,
   formatTimeShort,
@@ -612,6 +614,11 @@ export default function App() {
         }
         if (e.key === "3") {
           e.preventDefault();
+          setActiveTab("tools");
+          return;
+        }
+        if (e.key === "4") {
+          e.preventDefault();
           setActiveTab("bridge");
           return;
         }
@@ -1068,9 +1075,19 @@ export default function App() {
 
           <button
             type="button"
+            className={`ag-nav-pill ${activeTab === "tools" ? "active" : ""}`}
+            onClick={() => setActiveTab("tools")}
+            title="可用工具目录 (Ctrl+3)"
+          >
+            <Wrench size={14} />
+            <span className="ag-nav-label">工具箱</span>
+          </button>
+
+          <button
+            type="button"
             className={`ag-nav-pill ${activeTab === "bridge" ? "active" : ""}`}
             onClick={() => setActiveTab("bridge")}
-            title="桥接与 OAuth (Ctrl+3)"
+            title="桥接与 OAuth (Ctrl+4)"
           >
             <Shield size={14} />
             <span className="ag-nav-label">桥接与 OAuth</span>
@@ -1507,6 +1524,10 @@ export default function App() {
             onNotify={notify}
             onRequestConfirm={requestConfirm}
           />
+        )}
+
+        {activeTab === "tools" && (
+          <ToolsCatalogView readOnlyMode={readOnlyMode} onNotify={notify} />
         )}
 
         {activeTab === "bridge" && (

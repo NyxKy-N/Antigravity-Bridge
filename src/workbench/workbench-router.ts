@@ -7,7 +7,7 @@ import { Router, type NextFunction, type Request, type Response } from "express"
 import { validateWorkingDir } from "../agy/binary-locator.js";
 import { CheckpointManager } from "../local/checkpoint-manager.js";
 import { ProjectMemoryStore } from "../local/memory-store.js";
-import type { McpBridgeDeps } from "../mcp/create-server.js";
+import { listRegisteredToolsCatalog, type McpBridgeDeps } from "../mcp/create-server.js";
 import { OAuthStore, timingSafeEqualStr } from "../security/oauth-store.js";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -952,6 +952,31 @@ export function createWorkbenchRouter(
 
   router.get("/api/workbench/audit", requireLocalAccess, (_req, res) => {
     res.json(deps.auditLogger.getSummary(500));
+  });
+
+  router.get("/api/workbench/tools", requireLocalAccess, (_req, res) => {
+    const catalog = listRegisteredToolsCatalog(deps);
+    const audit = deps.auditLogger.getSummary(500);
+    const usageMap = new Map(audit.byTool.map((item) => [item.tool, item]));
+    const readOnlyMode = deps.workbenchBus?.isReadOnlyMode() ?? false;
+
+    const tools = catalog.map((t) => {
+      const stats = usageMap.get(t.name);
+      return {
+        ...t,
+        calls: stats?.total ?? 0,
+        errors: stats?.error ?? 0,
+        lastUsedAt: stats?.lastUsedAt ?? null
+      };
+    });
+
+    res.json({
+      total: tools.length,
+      readOnlyCount: tools.filter((t) => t.readOnly).length,
+      writeExecCount: tools.filter((t) => !t.readOnly).length,
+      readOnlyMode,
+      tools
+    });
   });
 
   router.post("/api/workbench/plan/clear", requireLocalAccess, (_req, res) => {
